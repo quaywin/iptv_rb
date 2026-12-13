@@ -8,7 +8,7 @@
     "test": "bun test-xtream.js",
     "test:live": "bun test.js",
     "build:catalog": "bun scripts/build-catalog.js",
-    "deploy": "wrangler pages deploy public --project-name=iptv",
+    "deploy": "npx --yes wrangler pages deploy public --project-name=iptv",
     "deploy:full": "bun run build:catalog && bun run deploy"
   },
   "author": "Your Name",
