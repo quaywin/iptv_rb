@@ -3,6 +3,9 @@ const {
   fetchWithFallback,
   buildCandidateUrls,
   PROVIDER_MIRRORS,
+  sanitizeM3uAttr,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 
 const COUNTRY_MAP = {
@@ -151,34 +154,28 @@ async function generateCdnPlaylist(customConfig = {}) {
     return (a.name || "").localeCompare(b.name || "");
   });
 
-  let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
+  const lines = ["#EXTM3U tvg-shift=0 m3uautoload=1"];
 
-  let scrapeBase = cfg.cdnScrapeServiceUrl || cfg.sports247ScrapeServiceUrl || cfg.damScrapeServiceUrl || cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg, "cdnScrapeServiceUrl", "sports247ScrapeServiceUrl", "damScrapeServiceUrl");
 
   for (const ch of channels) {
     const embedUrl = ch.url || `https://cdnlivetv.tv/api/v1/channels/player/?name=${encodeURIComponent(ch.name)}&code=${encodeURIComponent(ch.code || "")}&user=cdnlivetv&plan=free`;
     const isOffline = ch.status && ch.status.toLowerCase() === "offline";
     const statusSuffix = isOffline ? " ⚪" : "";
-    const displayName = `${ch.name} 📺${statusSuffix}`;
-    const tvgName = (ch.name || "").trim();
+    const displayName = sanitizeM3uAttr(`${ch.name} 📺${statusSuffix}`);
+    const tvgName = sanitizeM3uAttr(ch.name || "");
     const slug = ch.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-    const tvgId = `cdn-${slug}`;
+    const tvgId = sanitizeM3uAttr(`cdn-${slug}`);
     const c = getCdnChannelCountry(ch);
-    const groupTitle = `${c.flag} ${c.country}`;
-    const logo = ch.image || (c.code ? `https://purecatamphetamine.github.io/country-flag-icons/3x2/${c.code}.svg` : "");
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(embedUrl)}` : embedUrl;
+    const groupTitle = sanitizeM3uAttr(`${c.flag} ${c.country}`);
+    const logo = sanitizeM3uAttr(ch.image || (c.code ? `https://purecatamphetamine.github.io/country-flag-icons/3x2/${c.code}.svg` : ""));
+    const scrapeUrl = buildScrapeUrl(embedUrl, scrapeBase);
 
-    m3uContent += `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n`;
-    m3uContent += `${scrapeUrl}\n\n`;
+    lines.push(`#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n${scrapeUrl}`);
   }
 
   console.log(`Generated CDN Live TV playlist with ${channels.length} channels.`);
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

@@ -9,14 +9,22 @@ const {
   PROVIDER_MIRRORS,
   sanitizeM3uAttr,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
 } = require("../utils/helpers");
 
-const TIM_BROWSER_HEADERS = {
-  "Origin": "https://iptv-140.pages.dev",
-  "Referer": "https://iptv-140.pages.dev/",
-  "Sec-Fetch-Mode": "cors",
-  "Sec-Fetch-Site": "cross-site",
-};
+function buildCorsHeaders(cfg) {
+  const origin = cfg.corsOrigin || "https://iptv-140.pages.dev";
+  const referer = origin.endsWith("/") ? origin : `${origin}/`;
+  return {
+    "Origin": origin,
+    "Referer": referer,
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "cross-site",
+  };
+}
 
 function buildTimWatchUrl(baseWatchUrl, eventSlug) {
   if (!baseWatchUrl || !eventSlug) return "";
@@ -51,7 +59,7 @@ async function fetchTimStreamList(cfg) {
       timeoutMs: cfg.timeout || 6000,
       headers: {
         "User-Agent": cfg.userAgent,
-        ...TIM_BROWSER_HEADERS,
+        ...buildCorsHeaders(cfg),
       },
     });
 
@@ -94,7 +102,7 @@ async function resolveTimEventStream(event, cfg) {
       timeoutMs: 3500,
       headers: {
         "User-Agent": cfg.userAgent,
-        ...TIM_BROWSER_HEADERS,
+        ...buildCorsHeaders(cfg),
       },
     });
     return json.item?.streams?.[0]?.url || null;
@@ -126,7 +134,7 @@ async function generateTimLivePlaylist(customConfig = {}) {
     if (!starts_at) continue;
 
     // Filter within window
-    if (starts_at >= now - hoursBack * 3600 && starts_at <= now + hoursAhead * 3600) {
+    if (isWithinScheduleWindow(starts_at, now, hoursBack, hoursAhead)) {
       validEvents.push({
         ...item,
         starts_at,
@@ -136,9 +144,7 @@ async function generateTimLivePlaylist(customConfig = {}) {
   }
 
   function isLiveStream(s) {
-    const isUnderway = s.starts_at <= now && now - s.starts_at <= 3.5 * 3600;
-    const isStartingSoon = s.starts_at > now && s.starts_at <= now + 1800;
-    return isUnderway || isStartingSoon;
+    return isMatchLiveOrSoon(s.starts_at, null, now);
   }
 
   validEvents.sort((a, b) => {
@@ -149,9 +155,10 @@ async function generateTimLivePlaylist(customConfig = {}) {
     return a.starts_at - b.starts_at;
   });
 
-  // Resolve streams in parallel (batches of 10), capped at 15 events (live & soonest first)
+  // Resolve streams in parallel (batches of 10), capped at timResolveLimit (default 15, 8 in composite)
   const resolvedEvents = [];
-  const eventsToResolve = validEvents.slice(0, 15);
+  const resolveLimit = typeof cfg.timResolveLimit === "number" ? cfg.timResolveLimit : 15;
+  const eventsToResolve = validEvents.slice(0, resolveLimit);
   const batchSize = 10;
   for (let i = 0; i < eventsToResolve.length; i += batchSize) {
     const batch = eventsToResolve.slice(i, i + batchSize);
@@ -168,12 +175,7 @@ async function generateTimLivePlaylist(customConfig = {}) {
     }
   }
 
-  let scrapeBase = cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg);
 
   let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
 
@@ -188,7 +190,7 @@ async function generateTimLivePlaylist(customConfig = {}) {
     const groupTitle = normalizeSportGroup(s.category);
     const defaultLogo = s.logo || "";
     const logo = getLeagueLogo(s.category, defaultLogo);
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(s.streamUrl)}` : s.streamUrl;
+    const scrapeUrl = buildScrapeUrl(s.streamUrl, scrapeBase);
 
     const safeChannelName = sanitizeM3uAttr(channelName);
     const safeGroupTitle = sanitizeM3uAttr(groupTitle);

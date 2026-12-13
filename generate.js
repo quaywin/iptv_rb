@@ -19,11 +19,17 @@ const { hasM3uStreams } = require("./utils/helpers");
  * Generate combined live sports playlist (only live sport events, omitting 5,000+ 24/7 TV channels)
  */
 async function generateLiveSportsPlaylist(customConfig = {}) {
+  const compositeConfig = {
+    ...customConfig,
+    isComposite: true,
+    timeout: Math.min(customConfig.timeout || 3000, 3000),
+    timResolveLimit: customConfig.timResolveLimit || 6,
+  };
   const getSub = (filename, generator) => {
     if (typeof customConfig.getCachedPlaylist === "function") {
-      return customConfig.getCachedPlaylist(filename, () => generator(customConfig));
+      return customConfig.getCachedPlaylist(filename, () => generator(compositeConfig));
     }
-    return generator(customConfig);
+    return generator(compositeConfig);
   };
 
   const sources = [
@@ -34,16 +40,28 @@ async function generateLiveSportsPlaylist(customConfig = {}) {
     ["dam.m3u", generateDamPlaylist, "DAM"],
     ["pit.m3u", generatePitPlaylist, "PitSport"],
     ["cine.m3u", generateCinePlaylist, "Cinevid"],
+    ["gk.m3u", generateGkPlaylist, "GK"],
+    ["tim.m3u", generateTimLivePlaylist, "Tim Live"],
   ];
 
+  let successCount = 0;
   const results = await Promise.all(
     sources.map(([filename, gen, label]) =>
-      getSub(filename, gen).catch(e => {
-        console.error(`${label} error in live sports:`, e.message);
-        return "";
-      })
+      getSub(filename, gen)
+        .then(res => {
+          if (res) successCount++;
+          return res;
+        })
+        .catch(e => {
+          console.error(`${label} error in live sports:`, e.message);
+          return "";
+        })
     )
   );
+
+  if (successCount === 0) {
+    throw new Error("All live sports providers failed");
+  }
 
   const parts = results
     .filter(p => hasM3uStreams(p))
@@ -59,71 +77,51 @@ async function generateLiveSportsPlaylist(customConfig = {}) {
  * If getCachedPlaylist function is passed via customConfig, it reuses fresh cached data if available.
  */
 async function generateCombinedPlaylist(customConfig = {}) {
+  const compositeConfig = {
+    ...customConfig,
+    isComposite: true,
+    timeout: Math.min(customConfig.timeout || 3000, 3000),
+    timResolveLimit: customConfig.timResolveLimit || 6,
+  };
   const getSub = (filename, generator) => {
     if (typeof customConfig.getCachedPlaylist === "function") {
-      return customConfig.getCachedPlaylist(filename, () => generator(customConfig));
+      return customConfig.getCachedPlaylist(filename, () => generator(compositeConfig));
     }
-    return generator(customConfig);
+    return generator(compositeConfig);
   };
 
+  let successCount = 0;
+  const track = (label, p) =>
+    p
+      .then(res => {
+        if (res) successCount++;
+        return res;
+      })
+      .catch(e => {
+        console.error(`${label} error in combined:`, e.message);
+        return "";
+      });
+
   const [strm, ppv, timLive, timChannels, channel2, channel3, gk, pit, cine, dam, s247, channel4, channel5, cdn] = await Promise.all([
-    getSub("strm.m3u", generateStrmPlaylist).catch(e => {
-      console.error("STRM error in combined:", e.message);
-      return "";
-    }),
-    getSub("ppv.m3u", generatePpvPlaylist).catch(e => {
-      console.error("PPV error in combined:", e.message);
-      return "";
-    }),
-    getSub("tim.m3u", generateTimLivePlaylist).catch(e => {
-      console.error("Tim Live error in combined:", e.message);
-      return "";
-    }),
-    getSub("channels.m3u", generateTimChannelsPlaylist).catch(e => {
-      console.error("Tim Channels error in combined:", e.message);
-      return "";
-    }),
-    getSub("channel2.m3u", generateSportsbitePlaylist).catch(e => {
-      console.error("Channel2 error in combined:", e.message);
-      return "";
-    }),
-    getSub("channel3.m3u", generateChannel3Playlist).catch(e => {
-      console.error("Channel3 error in combined:", e.message);
-      return "";
-    }),
-    getSub("gk.m3u", generateGkPlaylist).catch(e => {
-      console.error("GK error in combined:", e.message);
-      return "";
-    }),
-    getSub("pit.m3u", generatePitPlaylist).catch(e => {
-      console.error("Pit error in combined:", e.message);
-      return "";
-    }),
-    getSub("cine.m3u", generateCinePlaylist).catch(e => {
-      console.error("Cine error in combined:", e.message);
-      return "";
-    }),
-    getSub("dam.m3u", generateDamPlaylist).catch(e => {
-      console.error("DAM error in combined:", e.message);
-      return "";
-    }),
-    getSub("247.m3u", generateSports247Playlist).catch(e => {
-      console.error("Sports247 error in combined:", e.message);
-      return "";
-    }),
-    getSub("channel4.m3u", generateChannel4Playlist).catch(e => {
-      console.error("Channel4 error in combined:", e.message);
-      return "";
-    }),
-    getSub("channel5.m3u", generateChannel5Playlist).catch(e => {
-      console.error("Channel5 error in combined:", e.message);
-      return "";
-    }),
-    getSub("cdn.m3u", generateCdnPlaylist).catch(e => {
-      console.error("CDN Events error in combined:", e.message);
-      return "";
-    }),
+    track("STRM", getSub("strm.m3u", generateStrmPlaylist)),
+    track("PPV", getSub("ppv.m3u", generatePpvPlaylist)),
+    track("Tim Live", getSub("tim.m3u", generateTimLivePlaylist)),
+    track("Tim Channels", getSub("channels.m3u", generateTimChannelsPlaylist)),
+    track("Channel2", getSub("channel2.m3u", generateSportsbitePlaylist)),
+    track("Channel3", getSub("channel3.m3u", generateChannel3Playlist)),
+    track("GK", getSub("gk.m3u", generateGkPlaylist)),
+    track("Pit", getSub("pit.m3u", generatePitPlaylist)),
+    track("Cine", getSub("cine.m3u", generateCinePlaylist)),
+    track("DAM", getSub("dam.m3u", generateDamPlaylist)),
+    track("Sports247", getSub("247.m3u", generateSports247Playlist)),
+    track("Channel4", getSub("channel4.m3u", generateChannel4Playlist)),
+    track("Channel5", getSub("channel5.m3u", generateChannel5Playlist)),
+    track("CDN Events", getSub("cdn.m3u", generateCdnPlaylist)),
   ]);
+
+  if (successCount === 0) {
+    throw new Error("All providers failed in combined playlist");
+  }
 
   const parts = [strm, ppv, timLive, timChannels, channel2, channel3, gk, pit, cine, dam, s247, channel4, channel5, cdn]
     .filter(p => hasM3uStreams(p))

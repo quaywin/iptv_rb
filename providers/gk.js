@@ -9,6 +9,10 @@ const {
   PROVIDER_MIRRORS,
   sanitizeM3uAttr,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
 } = require("../utils/helpers");
 
 /**
@@ -83,10 +87,7 @@ async function generateGkPlaylist(customConfig = {}) {
   const now = Math.floor(Date.now() / 1000);
   const { hoursBack, hoursAhead } = cfg;
 
-  const activeMatches = matches.filter(m => {
-    if (!m.starts_at) return true;
-    return m.starts_at >= now - hoursBack * 3600 && m.starts_at <= now + hoursAhead * 3600;
-  });
+  const activeMatches = matches.filter(m => isWithinScheduleWindow(m.starts_at, now, hoursBack, hoursAhead));
 
   if (!activeMatches.length) {
     console.log(`0 active GK streams out of ${matches.length} total. now=${now}`);
@@ -94,10 +95,7 @@ async function generateGkPlaylist(customConfig = {}) {
   }
 
   function isLiveMatch(m) {
-    if (!m.starts_at) return false;
-    const isUnderway = m.starts_at <= now && (m.ends_at ? m.ends_at >= now : now - m.starts_at <= 3.5 * 3600);
-    const isStartingSoon = m.starts_at > now && m.starts_at <= now + 1800;
-    return isUnderway || isStartingSoon;
+    return isMatchLiveOrSoon(m.starts_at, m.ends_at, now);
   }
 
   activeMatches.sort((a, b) => {
@@ -110,12 +108,7 @@ async function generateGkPlaylist(customConfig = {}) {
 
   console.log(`Filtered and sorted ${activeMatches.length} active GK streams.`);
 
-  let scrapeBase = cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg);
 
   let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
 
@@ -138,7 +131,7 @@ async function generateGkPlaylist(customConfig = {}) {
     const groupTitle = normalizeSportGroup(m.category, m.leagueName);
     const defaultLogo = m.poster || "";
     const logo = getLeagueLogo(m.leagueName || m.category, defaultLogo);
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(m.embedUrl)}` : m.embedUrl;
+    const scrapeUrl = buildScrapeUrl(m.embedUrl, scrapeBase);
 
     const safeChannelName = sanitizeM3uAttr(channelName);
     const safeGroupTitle = sanitizeM3uAttr(groupTitle);

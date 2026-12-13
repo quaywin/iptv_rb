@@ -8,6 +8,10 @@ const {
   PROVIDER_MIRRORS,
   sanitizeM3uAttr,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
 } = require("../utils/helpers");
 
 /**
@@ -78,7 +82,7 @@ async function generateStrmPlaylist(customConfig = {}) {
       return isKnown24_7;
     }
 
-    return ts >= now - hoursBack * 3600 && ts <= now + hoursAhead * 3600;
+    return isWithinScheduleWindow(ts, now, hoursBack, hoursAhead);
   });
 
   function is24_7Stream(stream) {
@@ -88,11 +92,8 @@ async function generateStrmPlaylist(customConfig = {}) {
   }
 
   function isLiveMatch(stream) {
-    const ts = stream.match_timestamp;
-    if (!ts || is24_7Stream(stream)) return false;
-    const isUnderway = ts <= now && now - ts <= 3.5 * 3600;
-    const isStartingSoon = ts > now && ts <= now + 1800;
-    return isUnderway || isStartingSoon;
+    if (is24_7Stream(stream)) return false;
+    return isMatchLiveOrSoon(stream.match_timestamp, null, now);
   }
 
   activeStreams.sort((a, b) => {
@@ -158,13 +159,8 @@ async function generateStrmPlaylist(customConfig = {}) {
     const logo = getLeagueLogo(stream.league, defaultLogo);
 
     const embedUrl = `${cfg.embedBaseUrl}/${category}/${stream.stream_key}1080p`;
-    let scrapeBase = cfg.strmScrapeServiceUrl || cfg.scrapeServiceUrl;
-    if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-      const join = scrapeBase.includes("?") ? "&" : "?";
-      scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-    }
-    const sep = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${sep}url=${encodeURIComponent(embedUrl)}` : embedUrl;
+    const scrapeBase = resolveScrapeBase(cfg, "strmScrapeServiceUrl");
+    const scrapeUrl = buildScrapeUrl(embedUrl, scrapeBase);
 
     const safeChannelName = sanitizeM3uAttr(channelName);
     const safeGroupTitle = sanitizeM3uAttr(groupTitle);

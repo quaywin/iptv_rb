@@ -3,6 +3,9 @@ const {
   fetchWithFallback,
   buildCandidateUrls,
   PROVIDER_MIRRORS,
+  sanitizeM3uAttr,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 
 const COUNTRY_MAP = {
@@ -142,31 +145,25 @@ async function generateVidcdnPlaylist(customConfig = {}) {
     return (a.name || "").localeCompare(b.name || "");
   });
 
-  let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
+  const lines = ["#EXTM3U tvg-shift=0 m3uautoload=1"];
 
-  let scrapeBase = cfg.cineScrapeServiceUrl || cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg, "cineScrapeServiceUrl");
   const embedBase = cfg.cineEmbedChannelBaseUrl || "https://cinevid.pro/embed/channel";
 
   for (const ch of channels) {
     const embedUrl = `${embedBase}/${ch.id}`;
-    const displayName = `${ch.name} 📺`;
-    const tvgName = (ch.name || "").trim();
-    const tvgId = ch.slug || ch.id;
+    const displayName = sanitizeM3uAttr(`${ch.name} 📺`);
+    const tvgName = sanitizeM3uAttr(ch.name || "");
+    const tvgId = sanitizeM3uAttr(ch.slug || ch.id);
     const c = getVidcdnChannelCountry(ch);
-    const groupTitle = `${c.flag} ${c.country}`;
-    const logo = ch.logo ? (ch.logo.startsWith("http") ? ch.logo : `https://vidcdn.vip${ch.logo}`) : "";
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(embedUrl)}` : embedUrl;
+    const groupTitle = sanitizeM3uAttr(`${c.flag} ${c.country}`);
+    const logo = sanitizeM3uAttr(ch.logo ? (ch.logo.startsWith("http") ? ch.logo : `https://vidcdn.vip${ch.logo}`) : "");
+    const scrapeUrl = buildScrapeUrl(embedUrl, scrapeBase);
 
-    m3uContent += `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n`;
-    m3uContent += `${scrapeUrl}\n\n`;
+    lines.push(`#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n${scrapeUrl}`);
   }
 
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

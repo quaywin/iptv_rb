@@ -6,6 +6,10 @@ const {
   fetchWithFallback,
   sanitizeM3uAttr,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
 } = require("../utils/helpers");
 
 /**
@@ -22,12 +26,15 @@ async function fetchPpvStreamList(cfg) {
 
     console.log(`Fetching PPV streams (primary: ${cfg.ppvApiUrl}, candidates: ${candidates.length})`);
 
+    const corsOrigin = cfg.corsOrigin || "https://iptv-140.pages.dev";
+    const corsReferer = corsOrigin.endsWith("/") ? corsOrigin : `${corsOrigin}/`;
+
     const data = await fetchWithFallback(candidates, {
       timeoutMs: cfg.timeout || 7000,
       headers: {
         "User-Agent": cfg.userAgent,
-        "Origin": "https://iptv-140.pages.dev",
-        "Referer": "https://iptv-140.pages.dev/",
+        "Origin": corsOrigin,
+        "Referer": corsReferer,
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "cross-site",
       },
@@ -74,7 +81,7 @@ async function generatePpvPlaylist(customConfig = {}) {
   const activeStreams = streams.filter(s => {
     const is24_7 = s.always_live === 1 || !s.starts_at || s.starts_at === 0 || s.tag === "24/7 channel";
     if (is24_7) return true;
-    return s.starts_at >= now - hoursBack * 3600 && s.starts_at <= now + hoursAhead * 3600;
+    return isWithinScheduleWindow(s.starts_at, now, hoursBack, hoursAhead);
   });
 
   if (!activeStreams.length) {
@@ -88,9 +95,7 @@ async function generatePpvPlaylist(customConfig = {}) {
 
   function isLiveMatch(s) {
     if (is24_7Channel(s)) return false;
-    const isUnderway = s.starts_at <= now && (s.ends_at >= now || now - s.starts_at <= 3.5 * 3600);
-    const isStartingSoon = s.starts_at > now && s.starts_at <= now + 1800;
-    return isUnderway || isStartingSoon;
+    return isMatchLiveOrSoon(s.starts_at, s.ends_at, now);
   }
 
   activeStreams.sort((a, b) => {
@@ -118,12 +123,7 @@ async function generatePpvPlaylist(customConfig = {}) {
 
   console.log(`Filtered and sorted ${activeStreams.length} active PPV streams.`);
 
-  let scrapeBase = cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg);
 
   let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
 
@@ -143,7 +143,7 @@ async function generatePpvPlaylist(customConfig = {}) {
     const groupTitle = is24_7 ? "📺 24/7 Sports Channels" : normalizeSportGroup(s.category, s.tag);
     const defaultLogo = s.poster || "";
     const logo = getLeagueLogo(s.tag || s.category, defaultLogo);
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(s.iframe)}` : s.iframe;
+    const scrapeUrl = buildScrapeUrl(s.iframe, scrapeBase);
 
     const safeChannelName = sanitizeM3uAttr(channelName);
     const safeGroupTitle = sanitizeM3uAttr(groupTitle);

@@ -8,6 +8,10 @@ const {
   PROVIDER_MIRRORS,
   sanitizeM3uAttr,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
 } = require("../utils/helpers");
 
 /**
@@ -70,7 +74,7 @@ async function generateDamPlaylist(customConfig = {}) {
   const activeStreams = streams.filter(s => {
     const is24_7 = s.always_live === 1 || !s.starts_at || s.starts_at === 0 || s.category === "24/7-streams";
     if (is24_7) return true;
-    return s.starts_at >= now - hoursBack * 3600 && s.starts_at <= now + hoursAhead * 3600;
+    return isWithinScheduleWindow(s.starts_at, now, hoursBack, hoursAhead);
   });
 
   if (!activeStreams.length) {
@@ -85,9 +89,7 @@ async function generateDamPlaylist(customConfig = {}) {
   function isLiveMatch(s) {
     if (is24_7Channel(s)) return false;
     if (s.status === "live") return true;
-    const isUnderway = s.starts_at <= now && (s.ends_at ? s.ends_at >= now : now - s.starts_at <= 3.5 * 3600);
-    const isStartingSoon = s.starts_at > now && s.starts_at <= now + 1800;
-    return isUnderway || isStartingSoon;
+    return isMatchLiveOrSoon(s.starts_at, s.ends_at, now);
   }
 
   activeStreams.sort((a, b) => {
@@ -116,12 +118,7 @@ async function generateDamPlaylist(customConfig = {}) {
   console.log(`Filtered and sorted ${activeStreams.length} active DAM streams.`);
 
   let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
-  let scrapeBase = cfg.damScrapeServiceUrl || cfg.scrapeServiceUrl || "";
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const sep = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${sep}proxy_segments=true`;
-  }
-  const separator = scrapeBase.includes("?") ? "&" : "?";
+  const scrapeBase = resolveScrapeBase(cfg, "damScrapeServiceUrl");
 
   for (const s of activeStreams) {
     const sportIcon = getSportIcon(s.category, "dam");
@@ -151,7 +148,7 @@ async function generateDamPlaylist(customConfig = {}) {
       }
     }
 
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(embedUrl)}` : embedUrl;
+    const scrapeUrl = buildScrapeUrl(embedUrl, scrapeBase);
 
     const safeChannelName = sanitizeM3uAttr(channelName);
     const safeGroupTitle = sanitizeM3uAttr(groupTitle);

@@ -451,8 +451,8 @@ function buildCandidateUrls(primaryUrl, alternateHosts = [], proxyBaseUrl = null
     }
   } catch (e) {}
 
-  // If proxyBaseUrl is provided (or defaults to proxy.quaywin.com), add /proxy-chunk candidate
-  const effectiveProxy = proxyBaseUrl || config.scrapeServiceUrl || "https://proxy.quaywin.com";
+  // Add /proxy-chunk candidate only when a proxy/scrape base URL is configured
+  const effectiveProxy = proxyBaseUrl || config.scrapeServiceUrl || "";
   if (effectiveProxy) {
     try {
       const proxyOrigin = new URL(effectiveProxy).origin;
@@ -478,11 +478,83 @@ function sanitizeM3uAttr(str) {
     .trim();
 }
 
+const STATIC_CHANNEL_FILES = new Set([
+  "channels.m3u",
+  "channel2.m3u",
+  "channel3.m3u",
+  "channel4.m3u",
+  "channel5.m3u",
+]);
+
+/**
+ * Return cache TTL in seconds: 24/7 channel lineups use at least 30 minutes,
+ * while live event playlists use the configured base TTL (default 180s).
+ */
+function getPlaylistCacheTtl(filename, baseTtlSec = 180) {
+  const base = Number(baseTtlSec) > 0 ? Number(baseTtlSec) : 180;
+  return STATIC_CHANNEL_FILES.has(filename) ? Math.max(base, 1800) : base;
+}
 /**
  * Check whether generated M3U text actually contains at least one stream entry
  */
 function hasM3uStreams(content) {
   return Boolean(typeof content === "string" && content.includes("#EXTINF"));
+}
+
+/**
+ * Check whether text is a syntactically valid M3U playlist (even if it currently has 0 entries)
+ */
+function isValidM3u(content) {
+  return Boolean(typeof content === "string" && /^\s*#EXTM3U\b/i.test(content));
+}
+
+/**
+ * Resolve scrape service base URL from config keys and ensure proxy_segments=true
+ */
+function resolveScrapeBase(cfg = {}, ...preferredKeys) {
+  let scrapeBase = "";
+  for (const key of preferredKeys) {
+    if (cfg[key]) {
+      scrapeBase = cfg[key];
+      break;
+    }
+  }
+  if (!scrapeBase && cfg.scrapeServiceUrl) {
+    scrapeBase = cfg.scrapeServiceUrl;
+  }
+  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
+    const join = scrapeBase.includes("?") ? "&" : "?";
+    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
+  }
+  return scrapeBase || "";
+}
+
+/**
+ * Wrap a target embed/stream URL with the configured scrape proxy base URL
+ */
+function buildScrapeUrl(targetUrl, scrapeBase) {
+  if (!targetUrl) return "";
+  if (!scrapeBase) return targetUrl;
+  const separator = scrapeBase.includes("?") ? "&" : "?";
+  return `${scrapeBase}${separator}url=${encodeURIComponent(targetUrl)}`;
+}
+
+/**
+ * Check whether an event timestamp falls within [now - hoursBack, now + hoursAhead]
+ */
+function isWithinScheduleWindow(ts, now, hoursBack = 4, hoursAhead = 24) {
+  if (!ts) return true;
+  return ts >= now - hoursBack * 3600 && ts <= now + hoursAhead * 3600;
+}
+
+/**
+ * Determine whether an event is currently live or starting soon
+ */
+function isMatchLiveOrSoon(startsAt, endsAt, now, soonSeconds = 1800, defaultDurationSeconds = 3.5 * 3600) {
+  if (!startsAt) return false;
+  const isUnderway = startsAt <= now && (endsAt ? endsAt >= now : now - startsAt <= defaultDurationSeconds);
+  const isStartingSoon = startsAt > now && startsAt <= now + soonSeconds;
+  return isUnderway || isStartingSoon;
 }
 
 /**
@@ -600,7 +672,7 @@ async function fetchWithFallback(urls, options = {}) {
   const urlList = rankCandidateUrls(rawList);
 
   const timeoutMs = Math.min(options.timeoutMs || options.timeout || 3500, 4500);
-  const maxTotalMs = options.maxTotalMs || 12000;
+  const maxTotalMs = options.maxTotalMs || Math.min(8000, Math.max(4500, timeoutMs * 2));
   const startedAt = Date.now();
   const responseType = options.responseType || "json";
   const fetchHeaders = options.headers || {};
@@ -665,6 +737,7 @@ function mergeConfig(customConfig = {}) {
       if (k === "XTREAM_PASSWORD") cleanCustom.xtreamPassword = v;
       if (k === "XTREAM_USERS") cleanCustom.xtreamUsers = v;
       if (k === "TIMEZONE") cleanCustom.timezone = v;
+      if (k === "CORS_ORIGIN") cleanCustom.corsOrigin = v;
       if (k === "EMBED_BASE_URL") cleanCustom.embedBaseUrl = v;
       if (k === "EPG_URL") cleanCustom.epgUrl = v;
       if (k === "TIM_EPG_URL") cleanCustom.timEpgUrl = v;
@@ -691,6 +764,12 @@ module.exports = {
   mergeConfig,
   sanitizeM3uAttr,
   hasM3uStreams,
+  isValidM3u,
+  getPlaylistCacheTtl,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
   normalizeChannelKey,
   getQualityRank,
   scoreBroadcastChannel,

@@ -3,6 +3,9 @@ compatibility_date = "2024-11-01"
 compatibility_flags = ["nodejs_compat"]
 pages_build_output_dir = "public"
 
+# Note: Set sensitive values (TMDB_API_KEY, XTREAM_PASSWORD, XTREAM_USERS)
+# in Cloudflare Pages Dashboard -> Settings -> Environment variables (Secrets).
+
 [vars]
 SCRAPE_SERVICE_URL = "https://proxy.quaywin.com/scrape-stream?proxy=true&proxy_segments=true"
 STREAM_API_URL = "https://strmfree.st/streams"

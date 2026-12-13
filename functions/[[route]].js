@@ -1,7 +1,7 @@
 const { getRouteHandler } = require("../routes.js");
 const { handleXtreamRequest } = require("../xtream.js");
 const { indexCatalog } = require("../providers/tmdb.js");
-const { hasM3uStreams } = require("../utils/helpers.js");
+const { hasM3uStreams, isValidM3u, getPlaylistCacheTtl } = require("../utils/helpers.js");
 
 const edgeCatalogCache = new Map();
 
@@ -41,7 +41,7 @@ function parseDisableBulkVod(value) {
   return "auto";
 }
 
-function buildRuntimeConfig(env) {
+function buildRuntimeConfig(env = {}, urlOrigin = "") {
   return {
     scrapeServiceUrl: env.SCRAPE_SERVICE_URL,
     strmScrapeServiceUrl: env.STRM_SCRAPE_SERVICE_URL,
@@ -68,6 +68,8 @@ function buildRuntimeConfig(env) {
     cdnEventsUrl: env.CDN_EVENTS_URL,
     cdnScrapeServiceUrl: env.CDN_SCRAPE_SERVICE_URL,
     embedBaseUrl: env.EMBED_BASE_URL,
+    corsOrigin: env.CORS_ORIGIN || urlOrigin || "https://iptv-140.pages.dev",
+    isEdge: true,
     timezone: env.TIMEZONE,
     xtreamPassword: env.XTREAM_PASSWORD !== undefined ? env.XTREAM_PASSWORD : "iptv",
     xtreamUsers: env.XTREAM_USERS || "",
@@ -86,7 +88,8 @@ function buildRuntimeConfig(env) {
 
 async function getEdgeCachedPlaylist(filename, generator, runtimeConfig, urlOrigin, waitUntil) {
   const cache = (typeof caches !== "undefined" && caches.default) ? caches.default : null;
-  const cacheTtl = runtimeConfig.cacheTtl || 180;
+  const cacheTtl = getPlaylistCacheTtl(filename, runtimeConfig.cacheTtl || 180);
+  const emptyTtl = Math.min(cacheTtl, 60);
   const cacheKey = cache ? new Request(`${urlOrigin}/__cache/m3u/${filename}`, { method: "GET" }) : null;
   const staleKey = cache ? new Request(`${urlOrigin}/__cache/m3u/${filename}?__stale=true`, { method: "GET" }) : null;
 
@@ -95,7 +98,7 @@ async function getEdgeCachedPlaylist(filename, generator, runtimeConfig, urlOrig
       const cached = await cache.match(cacheKey);
       if (cached) {
         const text = await cached.text();
-        if (hasM3uStreams(text)) return text;
+        if (isValidM3u(text)) return text;
       }
     } catch (_) {}
   }
@@ -107,36 +110,44 @@ async function getEdgeCachedPlaylist(filename, generator, runtimeConfig, urlOrig
         getEdgeCachedPlaylist(subFilename, subGen, runtimeConfig, urlOrigin, waitUntil),
     });
 
-    if (hasM3uStreams(content) && cache && cacheKey && staleKey) {
+    const hasStreams = hasM3uStreams(content);
+    const validEmpty = !hasStreams && isValidM3u(content);
+
+    if ((hasStreams || validEmpty) && cache && cacheKey) {
+      const ttl = hasStreams ? cacheTtl : emptyTtl;
       const freshRes = new Response(content, {
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": `public, max-age=${cacheTtl}, s-maxage=${cacheTtl}`,
+          "Cache-Control": `public, max-age=${ttl}, s-maxage=${ttl}`,
         },
       });
-      const staleRes = new Response(content, {
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "public, max-age=86400, s-maxage=86400",
-        },
-      });
+      const writes = [cache.put(cacheKey, freshRes)];
+
+      if (hasStreams && staleKey) {
+        const staleRes = new Response(content, {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=86400, s-maxage=86400",
+          },
+        });
+        writes.push(cache.put(staleKey, staleRes));
+      }
+
       if (waitUntil) {
-        waitUntil(cache.put(cacheKey, freshRes));
-        waitUntil(cache.put(staleKey, staleRes));
+        for (const p of writes) waitUntil(p);
       } else {
-        await cache.put(cacheKey, freshRes);
-        await cache.put(staleKey, staleRes);
+        await Promise.all(writes);
       }
     }
 
-    if (hasM3uStreams(content)) {
+    if (hasStreams || validEmpty) {
       return content;
     }
   } catch (err) {
     console.warn(`Edge playlist generation failed for ${filename}:`, err.message);
   }
 
-  // Fallback to 24h stale cache if upstream failed or returned 0 streams
+  // Fallback to 24h stale cache if upstream failed
   if (cache && staleKey) {
     try {
       const stale = await cache.match(staleKey);
@@ -179,7 +190,7 @@ export async function onRequest(context) {
   const clientIp = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
   const timeStr = new Date().toISOString().substring(11, 19);
   console.log(`[HTTP ${timeStr}] ${request.method} ${url.pathname}${url.search} | UA: "${ua}"${clientIp ? " | IP: " + clientIp : ""}`);
-  const runtimeConfig = buildRuntimeConfig(env);
+  const runtimeConfig = buildRuntimeConfig(env, url.origin);
   const edgeCache = createEdgeCacheAdapter(waitUntil);
   const catalogLoader = createEdgeCatalogLoader(env, url.origin);
 
@@ -211,15 +222,6 @@ export async function onRequest(context) {
     return new Response("Not Found", { status: 404 });
   }
 
-  // Edge cache (Cloudflare Cache API per path)
-  const cache = caches.default;
-  const cacheKey = new Request(url.toString(), { method: "GET" });
-
-  let response = await cache.match(cacheKey);
-  if (response) {
-    return response;
-  }
-
   try {
     const playlist = await getEdgeCachedPlaylist(
       route.filename,
@@ -229,60 +231,24 @@ export async function onRequest(context) {
       waitUntil
     );
 
-    if (!hasM3uStreams(playlist)) {
-      throw new Error("Generated playlist has 0 streams");
+    if (!isValidM3u(playlist)) {
+      return new Response("No playlist available", { status: 503 });
     }
 
-    const cacheTtl = env.CACHE_TTL ? parseInt(env.CACHE_TTL, 10) : 180;
+    const cacheTtl = getPlaylistCacheTtl(route.filename, runtimeConfig.cacheTtl || 180);
+    const maxAge = hasM3uStreams(playlist) ? cacheTtl : Math.min(cacheTtl, 60);
 
-    response = new Response(playlist, {
+    return new Response(playlist, {
       headers: {
         "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
         "Content-Disposition": `attachment; filename="${route.filename}"`,
         "Access-Control-Allow-Origin": "*",
-        "Cache-Control": `public, max-age=${cacheTtl}, s-maxage=${cacheTtl}`,
-        "Cloudflare-CDN-Cache-Control": `max-age=${cacheTtl}`,
+        "Cache-Control": `public, max-age=${maxAge}, s-maxage=${maxAge}`,
+        "Cloudflare-CDN-Cache-Control": `max-age=${maxAge}`,
       },
     });
-
-    // Cache kết quả tại Cloudflare Edge
-    if (waitUntil) {
-      waitUntil(cache.put(cacheKey, response.clone()));
-      // Lưu thêm một bản stale backup có thời hạn 24 giờ để dùng khi các API nguồn bị lỗi
-      const staleKey = new Request(`${url.origin}${url.pathname}?__stale=true`, { method: "GET" });
-      const staleResponse = new Response(playlist, {
-        headers: {
-          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${route.filename}"`,
-          "Access-Control-Allow-Origin": "*",
-          "Cache-Control": "public, max-age=86400",
-        },
-      });
-      waitUntil(cache.put(staleKey, staleResponse));
-    }
-
-    return response;
   } catch (error) {
     console.error(`Error generating playlist for ${url.pathname}:`, error.message);
-
-    // Fallback: Kiểm tra stale cache nếu có để cứu nguy cho người dùng
-    try {
-      const staleKey = new Request(`${url.origin}${url.pathname}?__stale=true`, { method: "GET" });
-      const staleResponse = await cache.match(staleKey);
-      if (staleResponse) {
-        console.warn(`Serving stale cache fallback for ${url.pathname}`);
-        const headers = new Headers(staleResponse.headers);
-        headers.set("Warning", '110 - "Response is Stale"');
-        headers.set("X-IPTV-Fallback", "stale-cache");
-        return new Response(staleResponse.body, {
-          status: 200,
-          headers,
-        });
-      }
-    } catch (staleErr) {
-      console.error("Stale cache lookup failed:", staleErr.message);
-    }
-
     return new Response("Error generating playlist: " + error.message, { status: 500 });
   }
 }

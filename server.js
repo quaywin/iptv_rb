@@ -3,23 +3,26 @@ const path = require("path");
 const config = require("./config");
 const { getRouteHandler } = require("./routes");
 const { handleXtreamRequest } = require("./xtream");
-const { hasM3uStreams } = require("./utils/helpers");
+const { hasM3uStreams, isValidM3u, getPlaylistCacheTtl } = require("./utils/helpers");
 
 const DATA_DIR = path.join(__dirname, "data");
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR);
 
-const memoryCache = new Map(); // filename -> { content, timestamp }
+const memoryCache = new Map(); // filename -> { content, timestamp, ttlMs }
 const inFlightRequests = new Map(); // filename -> Promise<string>
-const CACHE_TTL_MS = (config.cacheTtl || 180) * 1000;
+const BASE_CACHE_TTL_SEC = config.cacheTtl || 180;
+const EMPTY_CACHE_TTL_MS = Math.min(BASE_CACHE_TTL_SEC * 1000, 60 * 1000);
 
 /**
  * Get cached playlist or generate on-demand with thundering-herd protection
  */
 async function getOrGeneratePlaylist(filename, generator, pathname = filename) {
   const now = Date.now();
+  const targetTtlMs = getPlaylistCacheTtl(filename, BASE_CACHE_TTL_SEC) * 1000;
   const cached = memoryCache.get(filename);
+  const cachedTtl = cached?.ttlMs || targetTtlMs;
 
-  if (cached && (now - cached.timestamp < CACHE_TTL_MS)) {
+  if (cached && (now - cached.timestamp < cachedTtl)) {
     return cached.content;
   }
 
@@ -29,9 +32,9 @@ async function getOrGeneratePlaylist(filename, generator, pathname = filename) {
   if (!cached && fs.existsSync(cachePath)) {
     try {
       const stat = fs.statSync(cachePath);
-      if (now - stat.mtimeMs < CACHE_TTL_MS) {
+      if (now - stat.mtimeMs < targetTtlMs) {
         const diskContent = await Bun.file(cachePath).text();
-        memoryCache.set(filename, { content: diskContent, timestamp: stat.mtimeMs });
+        memoryCache.set(filename, { content: diskContent, timestamp: stat.mtimeMs, ttlMs: targetTtlMs });
         return diskContent;
       }
     } catch (e) {}
@@ -49,16 +52,20 @@ async function getOrGeneratePlaylist(filename, generator, pathname = filename) {
         });
 
         if (hasM3uStreams(generated)) {
-          memoryCache.set(filename, { content: generated, timestamp: Date.now() });
+          memoryCache.set(filename, { content: generated, timestamp: Date.now(), ttlMs: targetTtlMs });
           Bun.write(cachePath, generated).catch(() => {});
+          return generated;
+        }
+        if (isValidM3u(generated)) {
+          memoryCache.set(filename, { content: generated, timestamp: Date.now(), ttlMs: EMPTY_CACHE_TTL_MS });
           return generated;
         }
       } catch (err) {
         console.warn(`[${new Date().toISOString()}] Generation failed for ${pathname}:`, err.message);
       }
-      // If generation failed/empty, fallback to stale cache if present
+      // If generation failed/invalid, fallback to stale cache if present
       if (cached?.content && hasM3uStreams(cached.content)) {
-        console.warn(`[${new Date().toISOString()}] Generation empty/failed for ${pathname}, using stale cache.`);
+        console.warn(`[${new Date().toISOString()}] Generation failed for ${pathname}, using stale cache.`);
         return cached.content;
       }
       if (fs.existsSync(cachePath)) {
@@ -119,13 +126,16 @@ const server = Bun.serve({
         return new Response("No playlist available", { status: 404 });
       }
 
+      const routeTtl = getPlaylistCacheTtl(route.filename, BASE_CACHE_TTL_SEC);
+      const maxAge = hasM3uStreams(content) ? routeTtl : Math.min(routeTtl, 60);
+
       return new Response(content, {
         headers: {
           "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
           "Content-Disposition": `attachment; filename="${route.filename}"`,
           "Access-Control-Allow-Origin": "*",
-          "Cache-Control": `public, max-age=${config.cacheTtl || 180}`,
-          "Cloudflare-CDN-Cache-Control": `max-age=${config.cacheTtl || 180}`
+          "Cache-Control": `public, max-age=${maxAge}`,
+          "Cloudflare-CDN-Cache-Control": `max-age=${maxAge}`
         }
       });
     } catch (error) {

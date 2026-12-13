@@ -44,6 +44,7 @@ const config = {
   embedBaseUrl: env.EMBED_BASE_URL || "https://strmfree.st/embed",
   referer: env.REFERER || "https://strmfree.st/",
   origin: env.ORIGIN || "https://strmfree.st",
+  corsOrigin: env.CORS_ORIGIN || "https://iptv-140.pages.dev",
   userAgent: env.USER_AGENT || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
   checkInterval: getInt(env.CHECK_INTERVAL, 5 * 60 * 1000),
   cacheTtl: getInt(env.CACHE_TTL, 180), // in seconds

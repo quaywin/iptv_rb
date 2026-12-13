@@ -3,6 +3,9 @@ const {
   fetchWithFallback,
   buildCandidateUrls,
   PROVIDER_MIRRORS,
+  sanitizeM3uAttr,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 const { getTimChannelEpgId, getTimChannelLogo } = require("../utils/epg-tim");
 
@@ -37,12 +40,16 @@ function getChannelCountry(ch) {
   return { country: "United States", flag: "🇺🇸", order: 1 };
 }
 
-const TIM_BROWSER_HEADERS = {
-  "Origin": "https://iptv-140.pages.dev",
-  "Referer": "https://iptv-140.pages.dev/",
-  "Sec-Fetch-Mode": "cors",
-  "Sec-Fetch-Site": "cross-site",
-};
+function buildCorsHeaders(cfg) {
+  const origin = cfg.corsOrigin || "https://iptv-140.pages.dev";
+  const referer = origin.endsWith("/") ? origin : `${origin}/`;
+  return {
+    "Origin": origin,
+    "Referer": referer,
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "cross-site",
+  };
+}
 
 /**
  * Fetch 24/7 channels from tim-streams API with multi-mirror fallback
@@ -67,7 +74,7 @@ async function fetchTimChannelsList(cfg) {
       timeoutMs: cfg.timeout || 6000,
       headers: {
         "User-Agent": cfg.userAgent,
-        ...TIM_BROWSER_HEADERS,
+        ...buildCorsHeaders(cfg),
       },
     });
 
@@ -115,31 +122,25 @@ async function generateTimChannelsPlaylist(customConfig = {}) {
     return (a.name || "").localeCompare(b.name || "");
   });
 
-  let scrapeBase = cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg);
 
-  let m3uContent = `#EXTM3U ${epgHeader}tvg-shift=0 m3uautoload=1\n\n`;
+  const lines = [`#EXTM3U ${epgHeader}tvg-shift=0 m3uautoload=1`];
 
   for (const ch of channels) {
     const streamUrl = ch.streams[0].url;
-    const displayName = `${ch.name} 📺`;
-    const tvgName = (ch.name || "").trim();
-    const tvgId = getTimChannelEpgId(ch);
+    const displayName = sanitizeM3uAttr(`${ch.name} 📺`);
+    const tvgName = sanitizeM3uAttr(ch.name || "");
+    const tvgId = sanitizeM3uAttr(getTimChannelEpgId(ch));
     const tvgIdAttr = tvgId ? `tvg-id="${tvgId}" ` : "";
     const c = getChannelCountry(ch);
-    const groupTitle = `${c.flag} ${c.country}`;
-    const logo = getTimChannelLogo(ch);
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(streamUrl)}` : streamUrl;
+    const groupTitle = sanitizeM3uAttr(`${c.flag} ${c.country}`);
+    const logo = sanitizeM3uAttr(getTimChannelLogo(ch));
+    const scrapeUrl = buildScrapeUrl(streamUrl, scrapeBase);
 
-    m3uContent += `#EXTINF:-1 ${tvgIdAttr}tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n`;
-    m3uContent += `${scrapeUrl}\n\n`;
+    lines.push(`#EXTINF:-1 ${tvgIdAttr}tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n${scrapeUrl}`);
   }
 
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

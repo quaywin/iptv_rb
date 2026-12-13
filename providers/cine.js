@@ -9,6 +9,10 @@ const {
   PROVIDER_MIRRORS,
   sanitizeM3uAttr,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
 } = require("../utils/helpers");
 
 /**
@@ -142,8 +146,7 @@ async function generateCinePlaylist(customConfig = {}) {
 
   const activeEvents = events.filter(e => {
     if (e.status === "Live") return true;
-    if (!e.starts_at) return true;
-    return e.starts_at >= now - hoursBack * 3600 && e.starts_at <= now + hoursAhead * 3600;
+    return isWithinScheduleWindow(e.starts_at, now, hoursBack, hoursAhead);
   });
 
   if (!activeEvents.length) {
@@ -153,10 +156,7 @@ async function generateCinePlaylist(customConfig = {}) {
 
   function isLiveStream(e) {
     if (e.status === "Live") return true;
-    if (!e.starts_at) return false;
-    const isUnderway = e.starts_at <= now && now - e.starts_at <= 3.5 * 3600;
-    const isStartingSoon = e.starts_at > now && e.starts_at <= now + 1800;
-    return isUnderway || isStartingSoon;
+    return isMatchLiveOrSoon(e.starts_at, null, now);
   }
 
   activeEvents.sort((a, b) => {
@@ -170,12 +170,7 @@ async function generateCinePlaylist(customConfig = {}) {
   console.log(`Filtered and sorted ${activeEvents.length} active Cinevid events.`);
 
   let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
-  let scrapeBase = cfg.cineScrapeServiceUrl || cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg, "cineScrapeServiceUrl");
 
   for (const e of activeEvents) {
     const sportIcon = getSportIcon(e.sport || e.league, "cine");
@@ -195,7 +190,7 @@ async function generateCinePlaylist(customConfig = {}) {
 
     const groupTitle = normalizeSportGroup(e.sport, e.league);
     const logo = getLeagueLogo(e.league || e.sport, e.logo);
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(e.playUrl)}` : e.playUrl;
+    const scrapeUrl = buildScrapeUrl(e.playUrl, scrapeBase);
 
     const safeChannelName = sanitizeM3uAttr(channelName);
     const safeGroupTitle = sanitizeM3uAttr(groupTitle);

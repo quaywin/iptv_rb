@@ -3,6 +3,9 @@ const {
   fetchWithFallback,
   buildCandidateUrls,
   PROVIDER_MIRRORS,
+  sanitizeM3uAttr,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 const { getSportsbiteChannelEpgId, getSportsbiteChannelLogo } = require("../utils/epg-channel2");
 
@@ -141,31 +144,25 @@ async function generateSportsbitePlaylist(customConfig = {}) {
     return (a.name || "").localeCompare(b.name || "");
   });
 
-  let scrapeBase = cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg);
 
-  let m3uContent = `#EXTM3U ${epgHeader}tvg-shift=0 m3uautoload=1\n\n`;
+  const lines = [`#EXTM3U ${epgHeader}tvg-shift=0 m3uautoload=1`];
 
   for (const ch of channels) {
     const embedUrl = ch.embed_url || ch.manifest_url || ch.iframe_url;
-    const displayName = `${ch.name} 📺`;
-    const tvgName = (ch.name || "").trim();
-    const tvgId = getSportsbiteChannelEpgId(ch);
+    const displayName = sanitizeM3uAttr(`${ch.name} 📺`);
+    const tvgName = sanitizeM3uAttr(ch.name || "");
+    const tvgId = sanitizeM3uAttr(getSportsbiteChannelEpgId(ch));
     const tvgIdAttr = tvgId ? `tvg-id="${tvgId}" ` : "";
     const c = getSportsbiteChannelCountry(ch);
-    const groupTitle = `${c.flag} ${c.country}`;
-    const logo = getSportsbiteChannelLogo(ch);
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(embedUrl)}` : embedUrl;
+    const groupTitle = sanitizeM3uAttr(`${c.flag} ${c.country}`);
+    const logo = sanitizeM3uAttr(getSportsbiteChannelLogo(ch));
+    const scrapeUrl = buildScrapeUrl(embedUrl, scrapeBase);
 
-    m3uContent += `#EXTINF:-1 ${tvgIdAttr}tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n`;
-    m3uContent += `${scrapeUrl}\n\n`;
+    lines.push(`#EXTINF:-1 ${tvgIdAttr}tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n${scrapeUrl}`);
   }
 
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

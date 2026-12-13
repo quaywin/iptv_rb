@@ -1,4 +1,8 @@
 current_playlist.m3u
+playlist.m3u
+no_date.json
+today.json
+mixed_sport.json
 data/
 test*.m3u
 node_modules/

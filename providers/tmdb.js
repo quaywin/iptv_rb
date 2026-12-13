@@ -3,7 +3,6 @@
  * Fetches genres, catalog, metadata and builds resolver URLs
  */
 
-const DEFAULT_TMDB_API_KEY = "61e2290429798c561450eb56b26de19b";
 const TMDB_HOSTS = ["https://api.tmdb.org/3", "https://api.themoviedb.org/3"];
 const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
 
@@ -36,9 +35,14 @@ function setCachedTmdb(cacheKey, data) {
   memoryCache.set(cacheKey, { data, timestamp: Date.now() });
 }
 
-async function fetchTmdb(endpoint, params = {}, apiKey = DEFAULT_TMDB_API_KEY, timeoutMs = 8000) {
+async function fetchTmdb(endpoint, params = {}, apiKey = "", timeoutMs = 8000) {
+  const effectiveApiKey = String(apiKey || "").trim();
+  if (!effectiveApiKey) {
+    throw new Error("TMDB_API_KEY is not configured");
+  }
+
   const query = new URLSearchParams({
-    api_key: apiKey || DEFAULT_TMDB_API_KEY,
+    api_key: effectiveApiKey,
     language: "en-US",
     ...params,
   });
@@ -248,13 +252,24 @@ async function fetchPagedTmdb(endpoint, params, maxPages, apiKey) {
 function indexCatalog(raw) {
   if (!raw || !Array.isArray(raw.items)) return null;
   const itemById = new Map();
-  for (const item of raw.items) {
+  const searchEntries = new Array(raw.items.length);
+  for (let i = 0; i < raw.items.length; i++) {
+    const item = raw.items[i];
     const id = Number(item.stream_id || item.series_id);
     if (Number.isFinite(id) && id > 0) {
       itemById.set(id, item);
     }
+    searchEntries[i] = {
+      item,
+      text: String(item.title || item.name || "").toLowerCase(),
+    };
   }
-  return { ...raw, itemById };
+  const out = { ...raw };
+  Object.defineProperties(out, {
+    itemById: { value: itemById, enumerable: false },
+    searchEntries: { value: searchEntries, enumerable: false },
+  });
+  return out;
 }
 
 function loadLocalCatalog(type) {
@@ -325,6 +340,14 @@ function serveFromCatalog(catalog, categoryId, page, hasPageParam) {
 function searchLocalCatalog(catalog, query) {
   if (!catalog?.items || !query) return [];
   const q = query.trim().toLowerCase();
+  if (Array.isArray(catalog.searchEntries)) {
+    const matches = [];
+    for (let i = 0; i < catalog.searchEntries.length; i++) {
+      const entry = catalog.searchEntries[i];
+      if (entry.text.includes(q)) matches.push(entry.item);
+    }
+    return matches;
+  }
   return catalog.items.filter(it =>
     String(it.title || it.name || "").toLowerCase().includes(q)
   );
@@ -712,11 +735,64 @@ async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageP
  */
 async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
   try {
-    const [m, catalog] = await Promise.all([
+    const [tmdbRes, catalogRes] = await Promise.allSettled([
       fetchTmdb(`/movie/${tmdbId}`, { append_to_response: "credits,translations" }, apiKey),
       resolveCatalog("vod", catalogLoader),
     ]);
+    const catalog = catalogRes.status === "fulfilled" ? catalogRes.value : null;
     const catalogItem = catalog?.itemById?.get(Number(tmdbId));
+
+    if (tmdbRes.status !== "fulfilled" || !tmdbRes.value) {
+      if (tmdbRes.status === "rejected") {
+        console.warn(`TMDb live lookup skipped/failed for VOD ${tmdbId}: ${tmdbRes.reason?.message || "unknown"}`);
+      }
+      if (!catalogItem) return {};
+      const title = catalogItem.title || catalogItem.name || "Movie";
+      const year = catalogItem.year || "";
+      const icon = catalogItem.stream_icon || "";
+      return {
+        info: {
+          kinopoisk_url: `https://www.themoviedb.org/movie/${tmdbId}`,
+          tmdb_id: tmdbId,
+          name: title,
+          o_name: title,
+          cover_big: icon,
+          movie_image: icon,
+          backdrop_path: [],
+          release_date: year ? `${year}-01-01` : "",
+          releasedate: year ? `${year}-01-01` : "",
+          episode_run_time: "120",
+          duration: "120 min",
+          duration_secs: 7200,
+          youtube_trailer: "",
+          director: "",
+          actors: "",
+          cast: "",
+          description: "",
+          plot: "",
+          age: "",
+          country: "",
+          genre: "",
+          rating: String(catalogItem.rating || 0),
+          rating_5based: Number(catalogItem.rating_5based || 0),
+          rating_count_kinopoisk: 0,
+          subtitles: [],
+        },
+        movie_data: {
+          stream_id: Number(catalogItem.stream_id || tmdbId),
+          name: catalogItem.name || (year ? `${title} (${year})` : title),
+          title,
+          year,
+          added: catalogItem.added || String(Math.floor(Date.now() / 1000)),
+          category_id: catalogItem.category_id || (CURATED_YEARS.has(year) ? year : "1006"),
+          container_extension: "mp4",
+          custom_sid: "",
+          direct_source: "",
+        },
+      };
+    }
+
+    const m = tmdbRes.value;
     const year = m.release_date ? m.release_date.substring(0, 4) : "";
     const cast = (m.credits?.cast || []).slice(0, 5).map(c => c.name).join(", ");
     const director = (m.credits?.crew || []).find(c => c.job === "Director")?.name || "";
@@ -1112,11 +1188,76 @@ async function buildFullSeriesCatalog(apiKey) {
  */
 async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
   try {
-    const [s, catalog] = await Promise.all([
+    const [tmdbRes, catalogRes] = await Promise.allSettled([
       fetchTmdb(`/tv/${seriesId}`, { append_to_response: "credits,translations" }, apiKey),
       resolveCatalog("series", catalogLoader),
     ]);
+    const catalog = catalogRes.status === "fulfilled" ? catalogRes.value : null;
     const catalogItem = catalog?.itemById?.get(Number(seriesId));
+
+    if (tmdbRes.status !== "fulfilled" || !tmdbRes.value) {
+      if (tmdbRes.status === "rejected") {
+        console.warn(`TMDb live lookup skipped/failed for Series ${seriesId}: ${tmdbRes.reason?.message || "unknown"}`);
+      }
+      if (!catalogItem) return {};
+      const epId = encodeEpisodeId(Number(seriesId), 1, 1);
+      return {
+        seasons: [{
+          air_date: catalogItem.releaseDate || "",
+          episode_count: 1,
+          id: Number(seriesId),
+          name: "Season 1",
+          overview: catalogItem.plot || "",
+          season_number: 1,
+          cover: catalogItem.cover || "",
+          cover_big: catalogItem.cover || "",
+        }],
+        info: {
+          name: catalogItem.name || catalogItem.title || "Series",
+          cover: catalogItem.cover || "",
+          plot: catalogItem.plot || "",
+          cast: catalogItem.cast || "",
+          director: catalogItem.director || "",
+          genre: catalogItem.genre || "",
+          releaseDate: catalogItem.releaseDate || "",
+          last_modified: catalogItem.last_modified || String(Math.floor(Date.now() / 1000)),
+          rating: String(catalogItem.rating || 0),
+          rating_5based: Number(catalogItem.rating_5based || 0),
+          backdrop_path: catalogItem.backdrop_path || [],
+          youtube_trailer: "",
+          episode_run_time: catalogItem.episode_run_time || "45",
+          category_id: catalogItem.category_id || "1006",
+        },
+        episodes: {
+          "1": [{
+            id: epId,
+            episode_num: 1,
+            title: "Episode 1",
+            container_extension: "mp4",
+            info: {
+              name: "Episode 1",
+              overview: catalogItem.plot || "",
+              duration_secs: 2700,
+              duration: "45 min",
+              video: {},
+              audio: {},
+              bitrate: 0,
+              rating: Number(catalogItem.rating || 0),
+              season: 1,
+              tmdb_id: Number(seriesId),
+              series_id: seriesId,
+              subtitles: [],
+            },
+            custom_sid: "",
+            added: catalogItem.added || String(Math.floor(Date.now() / 1000)),
+            season: 1,
+            direct_source: "",
+          }],
+        },
+      };
+    }
+
+    const s = tmdbRes.value;
     const year = s.first_air_date ? s.first_air_date.substring(0, 4) : "";
     const cast = (s.credits?.cast || []).slice(0, 5).map(c => c.name).join(", ");
     const genre = (s.genres || []).map(g => g.name).join(", ");
@@ -1145,8 +1286,8 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
       });
     }
 
-    // Fetch season episodes in parallel batches of 6
-    const SEASON_BATCH_SIZE = 6;
+    // Fetch season episodes in parallel batches of 8
+    const SEASON_BATCH_SIZE = 8;
     for (let i = 0; i < validSeasons.length; i += SEASON_BATCH_SIZE) {
       const batch = validSeasons.slice(i, i + SEASON_BATCH_SIZE);
       await Promise.all(batch.map(async (seasonMeta) => {
@@ -1258,7 +1399,7 @@ function buildSeriesResolverUrl(tmdbId, season, episode, template = "") {
 }
 
 module.exports = {
-  DEFAULT_TMDB_API_KEY,
+  fetchTmdb,
   isAllCategory,
   encodeEpisodeId,
   decodeEpisodeId,

@@ -2,6 +2,9 @@ const {
   mergeConfig,
   fetchWithFallback,
   PROVIDER_MIRRORS,
+  sanitizeM3uAttr,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 
 const COUNTRY_MAP = {
@@ -306,10 +309,12 @@ function parseChannelsFromHtml(html) {
 async function fetchChannelsFromHtml(cfg) {
   const baseUrl = cfg.sports247Url || "https://en.sports247.ru";
   const userAgent = cfg.userAgent;
+  const timeoutMs = cfg.timeout || 5000;
 
   console.log(`Fallback: Fetching Sports247 channels from HTML: ${baseUrl}/channels`);
   const firstRes = await fetch(`${baseUrl}/channels`, {
     headers: { "User-Agent": userAgent },
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!firstRes.ok) throw new Error(`HTTP error ${firstRes.status}: ${firstRes.statusText}`);
@@ -327,7 +332,10 @@ async function fetchChannelsFromHtml(cfg) {
 
   const remainingResults = await mapConcurrent(remainingPages, 10, async (page) => {
     try {
-      const res = await fetch(`${baseUrl}/channels?page=${page}`, { headers: { "User-Agent": userAgent } });
+      const res = await fetch(`${baseUrl}/channels?page=${page}`, {
+        headers: { "User-Agent": userAgent },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
       if (!res.ok) return [];
       const html = await res.text();
       return parseChannelsFromHtml(html);
@@ -365,6 +373,9 @@ async function fetchSports247Channels(cfg) {
       try {
         channels = await fetchChannelsFromApi(cfg);
       } catch (apiErr) {
+        if (cfg.isEdge || cfg.isComposite) {
+          throw apiErr;
+        }
         console.warn(`Matchora channels API failed (${apiErr.message}). Falling back to HTML scraping...`);
         channels = await fetchChannelsFromHtml(cfg);
       }
@@ -375,7 +386,7 @@ async function fetchSports247Channels(cfg) {
     } catch (err) {
       console.error("Error fetching channels:", err.message);
       if (cachedChannels) return cachedChannels;
-      return [];
+      throw err;
     } finally {
       inFlightFetch = null;
     }
@@ -407,30 +418,24 @@ async function generateChannel4Playlist(customConfig = {}) {
     return getQualityRank(b.quality, b.name) - getQualityRank(a.quality, a.name);
   });
 
-  let scrapeBase = cfg.sports247ScrapeServiceUrl || cfg.damScrapeServiceUrl || cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg, "sports247ScrapeServiceUrl", "damScrapeServiceUrl");
 
-  let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
+  const lines = ["#EXTM3U tvg-shift=0 m3uautoload=1"];
 
   for (const ch of channels) {
     const c = getSports247ChannelCountry(ch);
-    const groupTitle = `${c.flag} ${c.country}`;
-    const displayName = `${ch.name} 📺`;
-    const tvgName = (ch.name || "").trim();
-    const tvgId = `sports247-${ch.channelId}`;
-    const logo = ch.flag || "";
-    const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(ch.embed)}` : ch.embed;
+    const groupTitle = sanitizeM3uAttr(`${c.flag} ${c.country}`);
+    const displayName = sanitizeM3uAttr(`${ch.name} 📺`);
+    const tvgName = sanitizeM3uAttr(ch.name || "");
+    const tvgId = sanitizeM3uAttr(`sports247-${ch.channelId}`);
+    const logo = sanitizeM3uAttr(ch.flag || "");
+    const scrapeUrl = buildScrapeUrl(ch.embed, scrapeBase);
 
-    m3uContent += `#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n`;
-    m3uContent += `${scrapeUrl}\n\n`;
+    lines.push(`#EXTINF:-1 tvg-id="${tvgId}" tvg-name="${tvgName}" tvg-logo="${logo}" group-title="${groupTitle}",${displayName}\n${scrapeUrl}`);
   }
 
   console.log(`Generated Sports247 / Matchora /channel4 playlist with ${channels.length} channels.`);
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

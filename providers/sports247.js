@@ -9,6 +9,8 @@ const {
   getQualityRank,
   scoreBroadcastChannel,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 
 // In-memory cache for event detail pages when using fallback HTML scraping (bounded)
@@ -266,6 +268,7 @@ async function fetchSports247EventsFromHtml(cfg) {
       "User-Agent": cfg.userAgent,
       "Referer": `${baseUrl}/`,
     },
+    signal: AbortSignal.timeout(cfg.timeout || 5000),
   });
 
   if (!res.ok) throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
@@ -322,7 +325,8 @@ async function fetchSports247EventsFromHtml(cfg) {
 
   const rawEvents = Array.from(eventMap.values());
   rawEvents.sort((a, b) => (a.isLive === b.isLive ? 0 : a.isLive ? -1 : 1));
-  const cappedEvents = rawEvents.slice(0, 20);
+  const htmlEventLimit = (cfg.isEdge || cfg.isComposite) ? 8 : 20;
+  const cappedEvents = rawEvents.slice(0, htmlEventLimit);
   const enriched = await mapConcurrent(cappedEvents, 8, async (evt) => {
     const details = await fetchEventDetails(evt.url, cfg.userAgent, cfg.timeout || 6000);
     return {
@@ -370,15 +374,10 @@ async function generateSports247Playlist(customConfig = {}) {
     return (a.startsAt || 0) - (b.startsAt || 0);
   });
 
-  let scrapeBase = cfg.sports247ScrapeServiceUrl || cfg.damScrapeServiceUrl || cfg.scrapeServiceUrl;
-  if (scrapeBase && !scrapeBase.includes("proxy_segments=true")) {
-    const join = scrapeBase.includes("?") ? "&" : "?";
-    scrapeBase = `${scrapeBase}${join}proxy_segments=true`;
-  }
-  const separator = scrapeBase ? (scrapeBase.includes("?") ? "&" : "?") : "?";
+  const scrapeBase = resolveScrapeBase(cfg, "sports247ScrapeServiceUrl", "damScrapeServiceUrl");
   const maxChannels = typeof cfg.maxChannelsPerEvent === "number" ? cfg.maxChannelsPerEvent : 4;
 
-  let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
+  const lines = ["#EXTM3U tvg-shift=0 m3uautoload=1"];
   let streamCount = 0;
 
   for (const evt of events) {
@@ -446,16 +445,15 @@ async function generateSports247Playlist(customConfig = {}) {
       const safeGroupTitle = sanitizeM3uAttr(groupTitle);
 
       const itemLogo = ch.logo && ch.logo.startsWith("http") ? ch.logo : logo;
-      const scrapeUrl = scrapeBase ? `${scrapeBase}${separator}url=${encodeURIComponent(ch.embed)}` : ch.embed;
+      const scrapeUrl = buildScrapeUrl(ch.embed, scrapeBase);
 
-      m3uContent += `#EXTINF:-1 tvg-name="${safeChannelName}" tvg-logo="${itemLogo}" group-title="${safeGroupTitle}",${safeChannelName}\n`;
-      m3uContent += `${scrapeUrl}\n\n`;
+      lines.push(`#EXTINF:-1 tvg-name="${safeChannelName}" tvg-logo="${itemLogo}" group-title="${safeGroupTitle}",${safeChannelName}\n${scrapeUrl}`);
       streamCount++;
     }
   }
 
   console.log(`Generated Sports247 playlist with ${streamCount} streams across ${events.length} events (capped at max ${maxChannels} streams/event).`);
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

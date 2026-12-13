@@ -17,7 +17,7 @@ const {
   generateCombinedPlaylist,
 } = require("./generate");
 const defaultConfig = require("./config");
-const { hasM3uStreams } = require("./utils/helpers");
+const { hasM3uStreams, isValidM3u, getPlaylistCacheTtl } = require("./utils/helpers");
 const {
   isAllCategory,
   decodeEpisodeId,
@@ -99,9 +99,14 @@ const PROVIDER_MAP = {
 };
 
 // In-memory cache & in-flight deduplication for parsed Xtream data per provider
-// providerKey -> { timestamp, m3uContent, categories, streams, streamMap, categoryStreams }
+// providerKey -> { timestamp, ttlMs, categories, streams, streamMap, categoryStreams }
 const xtreamCache = new Map();
 const xtreamInFlight = new Map();
+
+const RE_TVG_ID = /tvg-id="([^"]*)"/i;
+const RE_TVG_NAME = /tvg-name="([^"]*)"/i;
+const RE_TVG_LOGO = /tvg-logo="([^"]*)"/i;
+const RE_GROUP_TITLE = /group-title="([^"]*)"/i;
 
 /**
  * 32-bit positive integer hash function (djb2 variant)
@@ -204,19 +209,23 @@ function sortCategoryNames(names) {
  * Parse raw M3U text into structured Xtream categories and streams
  */
 function parseM3uToXtream(m3uContent) {
-  const lines = m3uContent.split(/\r?\n/);
   const rawItems = [];
   let currentItem = null;
+  let pos = 0;
+  const len = m3uContent.length;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+  while (pos < len) {
+    let nl = m3uContent.indexOf("\n", pos);
+    if (nl === -1) nl = len;
+    const line = m3uContent.slice(pos, nl).trim();
+    pos = nl + 1;
     if (!line) continue;
 
     if (line.startsWith("#EXTINF:")) {
-      const tvgIdMatch = line.match(/tvg-id="([^"]*)"/i);
-      const tvgNameMatch = line.match(/tvg-name="([^"]*)"/i);
-      const tvgLogoMatch = line.match(/tvg-logo="([^"]*)"/i);
-      const groupTitleMatch = line.match(/group-title="([^"]*)"/i);
+      const tvgIdMatch = line.match(RE_TVG_ID);
+      const tvgNameMatch = line.match(RE_TVG_NAME);
+      const tvgLogoMatch = line.match(RE_TVG_LOGO);
+      const groupTitleMatch = line.match(RE_GROUP_TITLE);
 
       const parsedTitle = extractExtinfTitle(line);
       const displayName = parsedTitle || (tvgNameMatch ? tvgNameMatch[1] : "Live Channel");
@@ -228,7 +237,7 @@ function parseM3uToXtream(m3uContent) {
         groupTitle: (groupTitleMatch ? groupTitleMatch[1] : "General").trim() || "General",
         epgId: tvgIdMatch ? tvgIdMatch[1] : "",
       };
-    } else if (line.startsWith("#")) {
+    } else if (line.charCodeAt(0) === 35 /* '#' */) {
       continue;
     } else if (currentItem) {
       rawItems.push({
@@ -389,10 +398,11 @@ async function getOrLoadXtreamData(providerKey, getOrGeneratePlaylist, cfg) {
   if (!providerDef) return null;
 
   const now = Date.now();
-  const ttlMs = (cfg.cacheTtl || 180) * 1000;
+  const ttlSec = getPlaylistCacheTtl(providerDef.filename, cfg.cacheTtl || 180);
+  const ttlMs = ttlSec * 1000;
   const cached = xtreamCache.get(providerKey);
 
-  if (cached && (now - cached.timestamp < ttlMs)) {
+  if (cached && (now - cached.timestamp < (cached.ttlMs || ttlMs))) {
     return cached;
   }
 
@@ -402,14 +412,15 @@ async function getOrLoadXtreamData(providerKey, getOrGeneratePlaylist, cfg) {
 
   const loadPromise = (async () => {
     const m3uContent = await getOrGeneratePlaylist(providerDef.filename, providerDef.generator, providerKey);
-    if (!hasM3uStreams(m3uContent)) {
+    if (!isValidM3u(m3uContent)) {
       return cached || null;
     }
 
     const parsed = parseM3uToXtream(m3uContent);
+    const entryTtlMs = hasM3uStreams(m3uContent) ? ttlMs : Math.min(ttlMs, 60 * 1000);
     const data = {
       timestamp: Date.now(),
-      m3uContent,
+      ttlMs: entryTtlMs,
       ...parsed,
     };
 
@@ -662,7 +673,8 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       return response;
     };
 
-    const liveCacheTtl = config.cacheTtl || 180;
+    const providerDef = PROVIDER_MAP[providerKey];
+    const liveCacheTtl = getPlaylistCacheTtl(providerDef?.filename, config.cacheTtl || 180);
 
     // Action: get_live_categories
     if (action === "get_live_categories") {

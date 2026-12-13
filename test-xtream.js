@@ -5,8 +5,21 @@ const {
   handleXtreamRequest,
 } = require("./xtream");
 const { buildVodResolverUrl, buildSeriesResolverUrl, encodeEpisodeId, decodeEpisodeId, indexCatalog } = require("./providers/tmdb");
-const { sanitizeM3uAttr, normalizeSportGroup, scoreBroadcastChannel } = require("./utils/helpers");
+const {
+  sanitizeM3uAttr,
+  normalizeSportGroup,
+  scoreBroadcastChannel,
+  hasM3uStreams,
+  isValidM3u,
+  resolveScrapeBase,
+  buildScrapeUrl,
+  isWithinScheduleWindow,
+  isMatchLiveOrSoon,
+  getPlaylistCacheTtl,
+} = require("./utils/helpers");
+const { fetchTmdb, getVodInfo, getSeriesInfo } = require("./providers/tmdb");
 const config = require("./config");
+const hasTmdbKey = Boolean(String(config.tmdbApiKey || "").trim());
 
 async function runXtreamTests() {
   console.log("=== Starting Xtream Codes API Unit & Integration Tests ===\n");
@@ -274,51 +287,55 @@ https://stream.example.com/skypl/index.m3u8
     throw new Error("Failed get_series with category_id=all when disableBulkVod=false");
   }
 
-  // 4b-3. Test Pagination (page=1, page=2)
-  const vodPage1Req = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=28&page=1`);
-  const vodPage1Res = await handleXtreamRequest({
-    req: vodPage1Req,
-    url: new URL(vodPage1Req.url),
-    config,
-    getOrGeneratePlaylist: dummyGetOrGenerate,
-  });
-  const vodPage1 = await vodPage1Res.json();
-  const page1Header = vodPage1Res.headers.get("X-Page");
+  if (hasTmdbKey) {
+    // 4b-3. Test Pagination (page=1, page=2)
+    const vodPage1Req = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=28&page=1`);
+    const vodPage1Res = await handleXtreamRequest({
+      req: vodPage1Req,
+      url: new URL(vodPage1Req.url),
+      config,
+      getOrGeneratePlaylist: dummyGetOrGenerate,
+    });
+    const vodPage1 = await vodPage1Res.json();
+    const page1Header = vodPage1Res.headers.get("X-Page");
 
-  const vodPage2Req = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=28&page=2`);
-  const vodPage2Res = await handleXtreamRequest({
-    req: vodPage2Req,
-    url: new URL(vodPage2Req.url),
-    config,
-    getOrGeneratePlaylist: dummyGetOrGenerate,
-  });
-  const vodPage2 = await vodPage2Res.json();
-  const page2Header = vodPage2Res.headers.get("X-Page");
+    const vodPage2Req = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=28&page=2`);
+    const vodPage2Res = await handleXtreamRequest({
+      req: vodPage2Req,
+      url: new URL(vodPage2Req.url),
+      config,
+      getOrGeneratePlaylist: dummyGetOrGenerate,
+    });
+    const vodPage2 = await vodPage2Res.json();
+    const page2Header = vodPage2Res.headers.get("X-Page");
 
-  console.log("VOD Pagination (Page 1 count):", vodPage1.length, vodPage1.length === 20 ? "PASSED" : "FAILED");
-  console.log("VOD Pagination (Page 2 count):", vodPage2.length, vodPage2.length === 20 ? "PASSED" : "FAILED");
-  console.log("VOD Pagination num indexing (Page 2 first num):", vodPage2[0]?.num === 21 ? "PASSED (num=21)" : "FAILED", `num=${vodPage2[0]?.num}`);
-  console.log("VOD Pagination headers (X-Page):", page1Header === "1" && page2Header === "2" ? "PASSED" : "FAILED");
-  if (vodPage1.length !== 20 || vodPage2.length !== 20 || vodPage2[0]?.num !== 21) {
-    throw new Error("Pagination test failed");
-  }
+    console.log("VOD Pagination (Page 1 count):", vodPage1.length, vodPage1.length === 20 ? "PASSED" : "FAILED");
+    console.log("VOD Pagination (Page 2 count):", vodPage2.length, vodPage2.length === 20 ? "PASSED" : "FAILED");
+    console.log("VOD Pagination num indexing (Page 2 first num):", vodPage2[0]?.num === 21 ? "PASSED (num=21)" : "FAILED", `num=${vodPage2[0]?.num}`);
+    console.log("VOD Pagination headers (X-Page):", page1Header === "1" && page2Header === "2" ? "PASSED" : "FAILED");
+    if (vodPage1.length !== 20 || vodPage2.length !== 20 || vodPage2[0]?.num !== 21) {
+      throw new Error("Pagination test failed");
+    }
 
-  // 4c. get_vod_info (Interstellar tmdbId 157336)
-  const vodInfoReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&vod_id=157336`);
-  const vodInfoRes = await handleXtreamRequest({
-    req: vodInfoReq,
-    url: new URL(vodInfoReq.url),
-    config,
-    getOrGeneratePlaylist: dummyGetOrGenerate,
-  });
-  const vodInfo = await vodInfoRes.json();
-  console.log("VOD Info for 157336:", vodInfo?.movie_data?.name ? "PASSED" : "FAILED", {
-    name: vodInfo?.movie_data?.name,
-    duration: vodInfo?.info?.duration,
-    actors: vodInfo?.info?.actors,
-  });
-  if (!vodInfo?.movie_data?.name) {
-    throw new Error("Failed get_vod_info");
+    // 4c. get_vod_info (Interstellar tmdbId 157336)
+    const vodInfoReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&vod_id=157336`);
+    const vodInfoRes = await handleXtreamRequest({
+      req: vodInfoReq,
+      url: new URL(vodInfoReq.url),
+      config,
+      getOrGeneratePlaylist: dummyGetOrGenerate,
+    });
+    const vodInfo = await vodInfoRes.json();
+    console.log("VOD Info for 157336:", vodInfo?.movie_data?.name ? "PASSED" : "FAILED", {
+      name: vodInfo?.movie_data?.name,
+      duration: vodInfo?.info?.duration,
+      actors: vodInfo?.info?.actors,
+    });
+    if (!vodInfo?.movie_data?.name) {
+      throw new Error("Failed get_vod_info");
+    }
+  } else {
+    console.log("Skipping live TMDB pagination & get_vod_info tests (TMDB_API_KEY not set)");
   }
 
   // 4d. Playback movie: /movie/:username/:password/157336.mp4
@@ -416,18 +433,23 @@ https://stream.example.com/skypl/index.m3u8
     throw new Error("Failed get_series_streams alias");
   }
 
-  // 5c. stream_id param fallback for get_vod_info
-  const vodFallbackReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&stream_id=157336`);
-  const vodFallbackRes = await handleXtreamRequest({
-    req: vodFallbackReq,
-    url: new URL(vodFallbackReq.url),
-    config,
-    getOrGeneratePlaylist: dummyGetOrGenerate,
-  });
-  const vodFallbackJson = await vodFallbackRes.json();
-  console.log("get_vod_info with stream_id fallback:", vodFallbackJson?.movie_data?.name ? "PASSED" : "FAILED");
-  if (!vodFallbackJson?.movie_data?.name) {
-    throw new Error("Failed get_vod_info stream_id fallback");
+  if (hasTmdbKey) {
+    // 5c. stream_id param fallback for get_vod_info
+    const vodFallbackReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&stream_id=157336`);
+    const vodFallbackRes = await handleXtreamRequest({
+      req: vodFallbackReq,
+      url: new URL(vodFallbackReq.url),
+      config,
+      getOrGeneratePlaylist: dummyGetOrGenerate,
+    });
+    const vodFallbackJson = await vodFallbackRes.json();
+    console.log("get_vod_info with stream_id fallback:", vodFallbackJson?.movie_data?.name ? "PASSED" : "FAILED");
+    if (!vodFallbackJson?.movie_data?.name) {
+      throw new Error("Failed get_vod_info stream_id fallback");
+    }
+
+    // 5f. Subtitles field check
+    console.log("get_vod_info subtitles field:", Array.isArray(vodFallbackJson?.info?.subtitles) ? "PASSED" : "FAILED");
   }
 
   // 5d. /vod/ route alias
@@ -456,9 +478,6 @@ https://stream.example.com/skypl/index.m3u8
   if (!Array.isArray(upJson) || upJson.length === 0) {
     throw new Error("u & p shortcut authentication failed");
   }
-
-  // 5f. Subtitles field check
-  console.log("get_vod_info subtitles field:", Array.isArray(vodFallbackJson?.info?.subtitles) ? "PASSED" : "FAILED");
 
   // 5g. Search query in get_vod_streams
   const searchReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&search=Avatar`);
@@ -972,6 +991,95 @@ https://stream.example.com/epl.m3u8
     throw new Error("Configured VOD/Series resolver URL still has unresolved placeholders");
   }
   console.log("Dual resolver URL (cinezo + cinejoy fallback): PASSED");
+
+  // --- Test 9: Core Helpers, Security & Edge Regression Checks ---
+  console.log("\n--- Test 9: Core Helpers, Security & Edge Regression Checks ---");
+
+  // 9a. M3U validation helpers (empty #EXTM3U vs invalid "")
+  if (!isValidM3u("#EXTM3U tvg-shift=0\n\n") || hasM3uStreams("#EXTM3U tvg-shift=0\n\n")) {
+    throw new Error("Expected empty #EXTM3U to be valid M3U without streams");
+  }
+  if (isValidM3u("") || isValidM3u("Not an M3U")) {
+    throw new Error("Expected non-M3U string to fail isValidM3u");
+  }
+
+  // 9b. resolveScrapeBase & buildScrapeUrl
+  const resolvedBase = resolveScrapeBase(
+    { scrapeServiceUrl: "https://proxy.example.com/scrape-stream?proxy=true", strmScrapeServiceUrl: "https://proxy.example.com/strm" },
+    "strmScrapeServiceUrl"
+  );
+  if (resolvedBase !== "https://proxy.example.com/strm?proxy_segments=true") {
+    throw new Error(`Unexpected resolveScrapeBase result: ${resolvedBase}`);
+  }
+  const wrappedUrl = buildScrapeUrl("https://strmfree.st/embed/1", resolvedBase);
+  if (wrappedUrl !== "https://proxy.example.com/strm?proxy_segments=true&url=https%3A%2F%2Fstrmfree.st%2Fembed%2F1") {
+    throw new Error(`Unexpected buildScrapeUrl result: ${wrappedUrl}`);
+  }
+  if (buildScrapeUrl("https://direct.example.com/live.m3u8", "") !== "https://direct.example.com/live.m3u8") {
+    throw new Error("buildScrapeUrl should pass through targetUrl when scrapeBase is empty");
+  }
+
+  // 9c. Schedule window & live detection helpers
+  const nowSec = 1700000000;
+  if (!isWithinScheduleWindow(nowSec + 3600, nowSec, 4, 24) || isWithinScheduleWindow(nowSec + 48 * 3600, nowSec, 4, 24)) {
+    throw new Error("isWithinScheduleWindow failed");
+  }
+  if (!isMatchLiveOrSoon(nowSec + 600, null, nowSec) || isMatchLiveOrSoon(nowSec + 7200, null, nowSec)) {
+    throw new Error("isMatchLiveOrSoon failed");
+  }
+
+  // 9d. Missing TMDB_API_KEY must reject instead of falling back to any hardcoded key
+  let missingKeyRejected = false;
+  try {
+    await fetchTmdb("/movie/157336", {}, "");
+  } catch (err) {
+    missingKeyRejected = err.message.includes("TMDB_API_KEY is not configured");
+  }
+  if (!missingKeyRejected) {
+    throw new Error("Expected fetchTmdb without API key to reject with TMDB_API_KEY is not configured");
+  }
+  const noKeyUnknownVodInfo = await getVodInfo(999999999, "");
+  if (noKeyUnknownVodInfo && noKeyUnknownVodInfo.info) {
+    throw new Error("Expected getVodInfo for unknown ID without API key to return empty object");
+  }
+  const noKeyCatalogSeriesInfo = await getSeriesInfo(888001, "", mockCatalogLoader);
+  if (noKeyCatalogSeriesInfo?.info?.name !== "Injected Show (2025)" || !noKeyCatalogSeriesInfo?.episodes?.["1"]?.length) {
+    throw new Error("Expected getSeriesInfo without API key to fall back to catalog metadata");
+  }
+
+  // 9e. Performance helpers: getPlaylistCacheTtl, CRLF/no-trailing-newline M3U scanner, non-enumerable catalog indexes
+  if (getPlaylistCacheTtl("channel4.m3u", 180) < 1800 || getPlaylistCacheTtl("strm.m3u", 180) !== 180) {
+    throw new Error("getPlaylistCacheTtl failed for 24/7 vs live playlists");
+  }
+  const crlfM3u = '#EXTM3U\r\n#EXTINF:-1 group-title="UK",BBC One\r\nhttps://example.com/bbc1.m3u8';
+  const parsedCrlf = parseM3uToXtream(crlfM3u);
+  if (parsedCrlf.streams.length !== 1 || parsedCrlf.streams[0].name !== "BBC One" || parsedCrlf.categories[0].category_name !== "UK") {
+    throw new Error(`CRLF / no-trailing-newline M3U parse failed: ${JSON.stringify(parsedCrlf.streams)}`);
+  }
+  const serializedInjected = JSON.parse(JSON.stringify(injectedVod));
+  if (serializedInjected.itemById !== undefined || serializedInjected.searchEntries !== undefined) {
+    throw new Error("Expected itemById and searchEntries to be non-enumerable");
+  }
+
+  // 9f. Cloudflare Pages Edge handler works outside CF runtime (no global caches)
+  const { onRequest } = await import("./functions/[[route]].js");
+  const edge404Res = await onRequest({
+    request: new Request("https://iptv.example.com/nonexistent-route"),
+    env: { XTREAM_PASSWORD: currentPass },
+  });
+  if (edge404Res.status !== 404) {
+    throw new Error(`Expected 404 from Edge handler for unknown route, got ${edge404Res.status}`);
+  }
+  const edgeAuthRes = await onRequest({
+    request: new Request(`https://iptv.example.com/player_api.php?username=strm&password=${currentPass}`),
+    env: { XTREAM_PASSWORD: currentPass },
+  });
+  const edgeAuthJson = await edgeAuthRes.json();
+  if (edgeAuthRes.status !== 200 || edgeAuthJson?.user_info?.auth !== 1) {
+    throw new Error("Edge handler Xtream auth failed");
+  }
+
+  console.log("Core helpers, security & Edge regression checks: PASSED");
 
   console.log("\n🎉 ALL XTREAM CODES API & VOD/SERIES TESTS PASSED SUCCESSFULLY! 🎉\n");
 }

@@ -8,6 +8,8 @@ const {
   normalizeChannelKey,
   scoreBroadcastChannel,
   normalizeSportGroup,
+  resolveScrapeBase,
+  buildScrapeUrl,
 } = require("../utils/helpers");
 
 const FINISHED_CDN_STATUSES = new Set(["FT", "ENDED", "FINISHED", "AET", "PEN", "CANC", "POSTP", "PST"]);
@@ -170,16 +172,10 @@ async function generateCdnPlaylist(customConfig = {}) {
 
   console.log(`Filtered and sorted ${activeEvents.length} active CDN Live events (out of ${events.length} total).`);
 
-  const scrapeBase = cfg.cdnScrapeServiceUrl || cfg.sports247ScrapeServiceUrl || cfg.damScrapeServiceUrl || cfg.scrapeServiceUrl;
-  let base = scrapeBase;
-  if (base && !base.includes("proxy_segments=true")) {
-    const join = base.includes("?") ? "&" : "?";
-    base = `${base}${join}proxy_segments=true`;
-  }
-  const sep = base ? (base.includes("?") ? "&" : "?") : "?";
+  const base = resolveScrapeBase(cfg, "cdnScrapeServiceUrl", "sports247ScrapeServiceUrl", "damScrapeServiceUrl");
   const maxChannels = typeof cfg.maxChannelsPerEvent === "number" ? cfg.maxChannelsPerEvent : 4;
 
-  let m3uContent = "#EXTM3U tvg-shift=0 m3uautoload=1\n\n";
+  const lines = ["#EXTM3U tvg-shift=0 m3uautoload=1"];
 
   for (const evt of activeEvents) {
     const sportIcon = getCdnSportIcon(evt.sport, evt.tournament);
@@ -247,14 +243,13 @@ async function generateCdnPlaylist(customConfig = {}) {
       const logo = ch.image || defaultLogo;
 
       const embedUrl = ch.url || `https://cdnlivetv.tv/api/v1/channels/player/?name=${encodeURIComponent(ch.channel_name || "")}&code=${encodeURIComponent(ch.channel_code || "")}&user=cdnlivetv&plan=free`;
-      const streamUrl = base ? `${base}${sep}url=${encodeURIComponent(embedUrl)}` : embedUrl;
+      const streamUrl = buildScrapeUrl(embedUrl, base);
 
-      m3uContent += `#EXTINF:-1 tvg-id="${sanitizeM3uAttr(ch.id || evt.gameId || "")}" tvg-name="${safeChannelName}" tvg-logo="${logo}" group-title="${safeGroupTitle}",${safeChannelName}\n`;
-      m3uContent += `${streamUrl}\n\n`;
+      lines.push(`#EXTINF:-1 tvg-id="${sanitizeM3uAttr(ch.id || evt.gameId || "")}" tvg-name="${safeChannelName}" tvg-logo="${logo}" group-title="${safeGroupTitle}",${safeChannelName}\n${streamUrl}`);
     });
   }
 
-  return m3uContent;
+  return `${lines.join("\n\n")}\n\n`;
 }
 
 module.exports = {

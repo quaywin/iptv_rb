@@ -5,15 +5,11 @@
   "main": "server.js",
   "scripts": {
     "start": "bun server.js",
-    "generate": "bun generate.js",
-    "test": "bun test.js",
+    "test": "bun test-xtream.js",
+    "test:live": "bun test.js",
     "build:catalog": "bun scripts/build-catalog.js",
     "deploy": "wrangler pages deploy public --project-name=iptv",
     "deploy:full": "bun run build:catalog && bun run deploy"
-  },
-  "dependencies": {
-    "crypto-js": "^4.2.0",
-    "node-cron": "^4.2.1"
   },
   "author": "Your Name",
   "license": "MIT",
