@@ -593,7 +593,7 @@ function buildCanonicalTmdbCacheKey(origin, action, params) {
   }
   entries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
   const qs = new URLSearchParams(entries).toString();
-  return `${origin}/__cache/xtream/v1/tmdb/${encodeURIComponent(action)}${qs ? `?${qs}` : ""}`;
+  return `${origin}/__cache/xtream/v2/tmdb/${encodeURIComponent(action)}${qs ? `?${qs}` : ""}`;
 }
 
 async function handleLiveStreamPlayback({ username, password, rawStream, config, getOrGeneratePlaylist, timeStr, userAgent, corsHeaders }) {
@@ -755,7 +755,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     // Action: get_live_categories
     if (action === "get_live_categories") {
-      const cacheKey = `${url.origin}/__cache/xtream/v1/live/${encodeURIComponent(providerKey)}/get_live_categories`;
+      const cacheKey = `${url.origin}/__cache/xtream/v2/live/${encodeURIComponent(providerKey)}/get_live_categories`;
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -775,7 +775,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
     // Action: get_live_streams
     if (action === "get_live_streams") {
       const catId = getParam(params, "category_id");
-      const cacheKey = `${url.origin}/__cache/xtream/v1/live/${encodeURIComponent(providerKey)}/get_live_streams?cat=${encodeURIComponent(catId || "all")}`;
+      const cacheKey = `${url.origin}/__cache/xtream/v2/live/${encodeURIComponent(providerKey)}/get_live_streams?cat=${encodeURIComponent(catId || "all")}`;
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -877,16 +877,17 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       if (cachedRes) return cachedRes;
 
       const info = await getVodInfo(vodId, config?.tmdbApiKey, catalogLoader);
-      console.log(`[XTREAM ${timeStr}] 🎬 get_vod_info (vodId: ${vodId}) -> "${info?.info?.name || "unknown"}"`);
+      const cacheable = Boolean(info?.info && !info._isFallback);
+      console.log(`[XTREAM ${timeStr}] 🎬 get_vod_info (vodId: ${vodId}) -> "${info?.info?.name || "unknown"}"${info?._isFallback ? " [fallback]" : ""}`);
       const res = Response.json(info, {
         status: 200,
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": info?.info ? "public, max-age=1800, s-maxage=21600" : "no-store",
+          "Cache-Control": cacheable ? "public, max-age=1800, s-maxage=21600" : "no-store",
         },
       });
-      return info?.info ? tryEdgePut(cacheKey, res) : res;
+      return cacheable ? tryEdgePut(cacheKey, res) : res;
     }
 
     // Action: Series Categories
@@ -1028,16 +1029,17 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       if (cachedRes) return cachedRes;
 
       const info = await getSeriesInfo(seriesId, config?.tmdbApiKey, catalogLoader);
-      console.log(`[XTREAM ${timeStr}] 🍿 get_series_info (seriesId: ${seriesId}) -> "${info?.info?.name || "unknown"}" (${info?.seasons?.length || 0} seasons)`);
+      const cacheable = Boolean(info?.info && !info._isFallback);
+      console.log(`[XTREAM ${timeStr}] 🍿 get_series_info (seriesId: ${seriesId}) -> "${info?.info?.name || "unknown"}" (${info?.seasons?.length || 0} seasons)${info?._isFallback ? " [fallback]" : ""}`);
       const res = Response.json(info, {
         status: 200,
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": info?.info ? "public, max-age=1800, s-maxage=21600" : "no-store",
+          "Cache-Control": cacheable ? "public, max-age=1800, s-maxage=21600" : "no-store",
         },
       });
-      return info?.info ? tryEdgePut(cacheKey, res) : res;
+      return cacheable ? tryEdgePut(cacheKey, res) : res;
     }
 
     // Action: EPG listings (get_short_epg, get_simple_data_table, get_all_epg)

@@ -823,7 +823,7 @@ https://stream.example.com/skypl/index.m3u8
   await edgeVodRes1.json();
   const storeSizeAfterVod = fakeEdgeStore.size;
   for (const cacheKey of fakeEdgeStore.keys()) {
-    if (!cacheKey.startsWith("http://localhost:3030/__cache/xtream/v1/")) {
+    if (!cacheKey.startsWith("http://localhost:3030/__cache/xtream/v2/")) {
       throw new Error(`Expected edgeCache key with real origin, got: ${cacheKey}`);
     }
   }
@@ -1139,6 +1139,21 @@ https://stream.example.com/epl.m3u8
   const noKeyCatalogSeriesInfo = await getSeriesInfo(888001, "", mockCatalogLoader);
   if (noKeyCatalogSeriesInfo?.info?.name !== "Injected Show (2025)" || !noKeyCatalogSeriesInfo?.episodes?.["1"]?.length) {
     throw new Error("Expected getSeriesInfo without API key to fall back to catalog metadata");
+  }
+  if (!noKeyCatalogSeriesInfo._isFallback || JSON.parse(JSON.stringify(noKeyCatalogSeriesInfo))._isFallback !== undefined) {
+    throw new Error("Expected non-enumerable _isFallback flag on catalog fallback");
+  }
+  const fbCacheStore = new Map();
+  const fbEdgeCache = {
+    async match(k) { const h = fbCacheStore.get(k); return h ? h.clone() : null; },
+    put(k, r) { fbCacheStore.set(k, r.clone()); },
+  };
+  const fbSeriesReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series_info&series_id=888001`);
+  const fbSeriesRes = await handleXtreamRequest({ req: fbSeriesReq, url: new URL(fbSeriesReq.url), config: { ...config, tmdbApiKey: "" }, getOrGeneratePlaylist: dummyGetOrGenerate, edgeCache: fbEdgeCache, catalogLoader: mockCatalogLoader });
+  const fbVodReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&vod_id=999001`);
+  const fbVodRes = await handleXtreamRequest({ req: fbVodReq, url: new URL(fbVodReq.url), config: { ...config, tmdbApiKey: "" }, getOrGeneratePlaylist: dummyGetOrGenerate, edgeCache: fbEdgeCache, catalogLoader: mockCatalogLoader });
+  if (fbSeriesRes.headers.get("Cache-Control") !== "no-store" || fbVodRes.headers.get("Cache-Control") !== "no-store" || fbCacheStore.size !== 0) {
+    throw new Error(`Expected fallback info responses to use no-store and skip edgeCache (cacheSize=${fbCacheStore.size})`);
   }
 
   // 9e. Performance helpers: getPlaylistCacheTtl, CRLF/no-trailing-newline M3U scanner, non-enumerable catalog indexes

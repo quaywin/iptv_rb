@@ -241,6 +241,11 @@ function dateToUnixTs(dateStr, fallback = "0") {
   return String(Math.max(0, Math.floor(parsedMs / 1000)));
 }
 
+function markFallback(obj) {
+  Object.defineProperty(obj, "_isFallback", { value: true, enumerable: false });
+  return obj;
+}
+
 function dedupeById(list) {
   const seen = new Set();
   const out = [];
@@ -822,7 +827,7 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
       const catIds = Array.isArray(catalogItem.category_ids) && catalogItem.category_ids.length
         ? catalogItem.category_ids
         : [Number(catId)];
-      return {
+      return markFallback({
         info: {
           kinopoisk_url: `https://www.themoviedb.org/movie/${cleanId}`,
           tmdb_id: String(cleanId),
@@ -865,7 +870,7 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
           custom_sid: "",
           direct_source: "",
         },
-      };
+      });
     }
 
     const m = tmdbRes.value;
@@ -1332,7 +1337,7 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
       const epId = encodeEpisodeId(Number(cleanId), 1, 1);
       const releaseDate = catalogItem.releaseDate || "";
       const addedTs = catalogItem.added || dateToUnixTs(releaseDate, Math.floor(Date.now() / 1000));
-      return {
+      return markFallback({
         seasons: [{
           air_date: releaseDate,
           episode_count: 1,
@@ -1392,7 +1397,7 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
             direct_source: "",
           }],
         },
-      };
+      });
     }
 
     const s = tmdbRes.value;
