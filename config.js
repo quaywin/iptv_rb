@@ -48,6 +48,7 @@ const config = {
   userAgent: env.USER_AGENT || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
   checkInterval: getInt(env.CHECK_INTERVAL, 5 * 60 * 1000),
   cacheTtl: getInt(env.CACHE_TTL, 180), // in seconds
+  cacheVersion: env.CACHE_VERSION ? String(env.CACHE_VERSION).trim() : "v2",
   timeout: getInt(env.TIMEOUT, 5000),
   hoursBack: getInt(env.HOURS_BACK, 4),
   hoursAhead: getInt(env.HOURS_AHEAD, 24),

@@ -1272,6 +1272,23 @@ https://stream.example.com/epl.m3u8
   if (encMovieRes.status !== 302 || badEscRes.status !== 401) {
     throw new Error(`Expected encMovie=302 and badEsc=401, got ${encMovieRes.status} and ${badEscRes.status}`);
   }
+
+  // 9n. Deployment-scoped cacheVersion isolates edgeCache keys across deploys
+  const verCacheStore = new Map();
+  const verEdgeCache = {
+    async match(k) { const h = verCacheStore.get(k); return h ? h.clone() : null; },
+    put(k, r) { verCacheStore.set(k, r.clone()); },
+  };
+  await handleXtreamRequest({ req: new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_categories`), url: new URL(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_categories`), config: { ...config, cacheVersion: "deploy1-aaaaaaaa" }, getOrGeneratePlaylist: dummyGetOrGenerate, edgeCache: verEdgeCache });
+  await handleXtreamRequest({ req: new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_categories`), url: new URL(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_categories`), config: { ...config, cacheVersion: "deploy2-bbbbbbbb" }, getOrGeneratePlaylist: dummyGetOrGenerate, edgeCache: verEdgeCache });
+  const verKeys = [...verCacheStore.keys()];
+  if (
+    verKeys.length !== 2 ||
+    !verKeys.some(k => k.includes("/__cache/xtream/deploy1-aaaaaaaa/tmdb/")) ||
+    !verKeys.some(k => k.includes("/__cache/xtream/deploy2-bbbbbbbb/tmdb/"))
+  ) {
+    throw new Error(`Expected separate deploy-scoped cache keys, got ${JSON.stringify(verKeys)}`);
+  }
   if (hasTmdbKey) {
     const avatarSearchReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&search=Avatar&page=1`);
     const avatarSearchRes = await handleXtreamRequest({ req: avatarSearchReq, url: new URL(avatarSearchReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });

@@ -40,6 +40,26 @@ function parseDisableBulkVod(value) {
   return "auto";
 }
 
+function sanitizeCacheVersion(value) {
+  return String(value || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || "v2";
+}
+
+function resolveCacheVersion(env = {}) {
+  const manual = String(env.CACHE_VERSION || "").trim();
+  if (manual) return sanitizeCacheVersion(manual);
+  const parts = [];
+  const pagesUrl = String(env.CF_PAGES_URL || "").trim();
+  if (pagesUrl) {
+    try {
+      const slug = new URL(pagesUrl).hostname.split(".")[0];
+      if (slug) parts.push(slug);
+    } catch (_) {}
+  }
+  const sha = String(env.CF_PAGES_COMMIT_SHA || "").trim();
+  if (sha) parts.push(sha.slice(0, 8));
+  return parts.length ? sanitizeCacheVersion(parts.join("-")) : "v2";
+}
+
 function buildRuntimeConfig(env = {}, urlOrigin = "") {
   return {
     scrapeServiceUrl: env.SCRAPE_SERVICE_URL,
@@ -76,6 +96,7 @@ function buildRuntimeConfig(env = {}, urlOrigin = "") {
     vodResolverUrl: env.VOD_RESOLVER_URL || "",
     seriesResolverUrl: env.SERIES_RESOLVER_URL || "",
     cacheTtl: env.CACHE_TTL ? parseInt(env.CACHE_TTL, 10) : 180,
+    cacheVersion: resolveCacheVersion(env),
     hoursBack: env.HOURS_BACK ? parseInt(env.HOURS_BACK, 10) : undefined,
     hoursAhead: env.HOURS_AHEAD ? parseInt(env.HOURS_AHEAD, 10) : undefined,
     cdnHoursAhead: env.CDN_HOURS_AHEAD ? parseInt(env.CDN_HOURS_AHEAD, 10) : 72,

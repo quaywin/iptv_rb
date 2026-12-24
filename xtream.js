@@ -582,7 +582,12 @@ function shouldRejectBulkVod(config, userAgent) {
   return /\bowntv\b/i.test(userAgent || "");
 }
 
-function buildCanonicalTmdbCacheKey(origin, action, params) {
+function getCacheVersion(cfg) {
+  const raw = String(cfg?.cacheVersion || "v2").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  return raw || "v2";
+}
+
+function buildCanonicalTmdbCacheKey(origin, action, params, cacheVersion = "v2") {
   const entries = [];
   for (const [k, v] of params.entries()) {
     const lk = k.toLowerCase();
@@ -593,7 +598,7 @@ function buildCanonicalTmdbCacheKey(origin, action, params) {
   }
   entries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
   const qs = new URLSearchParams(entries).toString();
-  return `${origin}/__cache/xtream/v2/tmdb/${encodeURIComponent(action)}${qs ? `?${qs}` : ""}`;
+  return `${origin}/__cache/xtream/${cacheVersion}/tmdb/${encodeURIComponent(action)}${qs ? `?${qs}` : ""}`;
 }
 
 async function handleLiveStreamPlayback({ username, password, rawStream, config, getOrGeneratePlaylist, timeStr, userAgent, corsHeaders }) {
@@ -752,10 +757,11 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     const providerDef = PROVIDER_MAP[providerKey];
     const liveCacheTtl = getPlaylistCacheTtl(providerDef?.filename, config.cacheTtl || 180);
+    const cacheVersion = getCacheVersion(config);
 
     // Action: get_live_categories
     if (action === "get_live_categories") {
-      const cacheKey = `${url.origin}/__cache/xtream/v2/live/${encodeURIComponent(providerKey)}/get_live_categories`;
+      const cacheKey = `${url.origin}/__cache/xtream/${cacheVersion}/live/${encodeURIComponent(providerKey)}/get_live_categories`;
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -775,7 +781,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
     // Action: get_live_streams
     if (action === "get_live_streams") {
       const catId = getParam(params, "category_id");
-      const cacheKey = `${url.origin}/__cache/xtream/v2/live/${encodeURIComponent(providerKey)}/get_live_streams?cat=${encodeURIComponent(catId || "all")}`;
+      const cacheKey = `${url.origin}/__cache/xtream/${cacheVersion}/live/${encodeURIComponent(providerKey)}/get_live_streams?cat=${encodeURIComponent(catId || "all")}`;
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -800,7 +806,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     // Action: VOD Movie Categories
     if (action === "get_vod_categories") {
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -845,7 +851,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         );
       }
 
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -872,7 +878,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       if (!vodId || !/^\d+$/.test(vodId)) {
         return Response.json({}, { status: 200, headers: { ...CORS_HEADERS, "Cache-Control": "no-store" } });
       }
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -892,7 +898,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     // Action: Series Categories
     if (action === "get_series_categories") {
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -937,7 +943,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         );
       }
 
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, "get_series", params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, "get_series", params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -960,7 +966,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     // Action: Search (search / search_vod / search_series)
     if (action === "search" || action === "search_vod" || action === "search_series") {
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -1024,7 +1030,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       if (!seriesId || !/^\d+$/.test(seriesId)) {
         return Response.json({}, { status: 200, headers: { ...CORS_HEADERS, "Cache-Control": "no-store" } });
       }
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params, cacheVersion);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
