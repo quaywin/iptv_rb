@@ -218,6 +218,29 @@ function isReleasedDate(dateStr, todayStr) {
   return clean <= todayStr;
 }
 
+function formatDurationHms(minutes) {
+  const mins = Number(minutes);
+  if (!Number.isFinite(mins) || mins <= 0) return "";
+  const totalSecs = Math.round(mins * 60);
+  const h = Math.floor(totalSecs / 3600);
+  const m = Math.floor((totalSecs % 3600) / 60);
+  const s = totalSecs % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatRating(voteAverage) {
+  const val = Number(voteAverage);
+  if (!Number.isFinite(val) || val <= 0) return "0";
+  return val.toFixed(1);
+}
+
+function dateToUnixTs(dateStr, fallback = "0") {
+  if (!dateStr || typeof dateStr !== "string") return String(fallback);
+  const parsedMs = Date.parse(dateStr);
+  if (!Number.isFinite(parsedMs)) return String(fallback);
+  return String(Math.max(0, Math.floor(parsedMs / 1000)));
+}
+
 function dedupeById(list) {
   const seen = new Set();
   const out = [];
@@ -311,6 +334,7 @@ async function resolveCatalog(type, catalogLoader) {
 }
 
 function serveFromCatalog(catalog, categoryId, page, hasPageParam) {
+  const safePage = Math.max(1, parseInt(page, 10) || 1);
   let fullList = [];
   if (isAllCategory(categoryId)) {
     fullList = catalog.items || [];
@@ -326,9 +350,9 @@ function serveFromCatalog(catalog, categoryId, page, hasPageParam) {
   }
 
   const sliced = hasPageParam
-    ? fullList.slice((page - 1) * 20, page * 20)
+    ? fullList.slice((safePage - 1) * 20, safePage * 20)
     : fullList;
-  const baseNum = hasPageParam ? (page - 1) * 20 : 0;
+  const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
   const result = sliced.map((item, idx) => ({ ...item, num: baseNum + idx + 1 }));
   Object.defineProperty(result, "_totalCount", {
     value: fullList.length,
@@ -372,7 +396,7 @@ function mapVodItem(m, idx, primaryCatId, categoryIdsSet = null) {
     stream_type: "movie",
     stream_id: m.id,
     stream_icon: m.poster_path ? `${TMDB_IMAGE_BASE}/w500${m.poster_path}` : "",
-    rating: String(m.vote_average || 0),
+    rating: formatRating(m.vote_average),
     rating_5based: Number(((m.vote_average || 0) / 2).toFixed(1)),
     added: String(addedTs),
     category_id: String(primaryCatId),
@@ -419,7 +443,7 @@ function mapSeriesItem(s, idx, primaryCatId, categoryIdsSet = null) {
     releaseDate: s.first_air_date || "",
     last_modified: airDateTs,
     added: airDateTs,
-    rating: String(s.vote_average || 0),
+    rating: formatRating(s.vote_average),
     rating_5based: Number(((s.vote_average || 0) / 2).toFixed(1)),
     backdrop_path: s.backdrop_path ? [`${TMDB_IMAGE_BASE}/w1280${s.backdrop_path}`] : [],
     youtube_trailer: "",
@@ -518,7 +542,7 @@ function encodeEpisodeId(seriesId, seasonNum, episodeNum) {
   const sid = Number(seriesId);
   const s = Number(seasonNum);
   const e = Number(episodeNum);
-  if (Number.isFinite(sid) && s >= 0 && s < 100 && e >= 0 && e < 100) {
+  if (Number.isFinite(sid) && sid >= 0 && sid < 80000000 && s >= 0 && s < 100 && e >= 0 && e < 100) {
     return String(sid * 10000 + s * 100 + e);
   }
   return (
@@ -544,11 +568,11 @@ function decodeEpisodeId(rawStream) {
   if (!numMatch) return null;
 
   const digits = numMatch[1];
-  if (digits.length === 15 && digits.startsWith("8")) {
+  if (digits.length >= 15 && digits.startsWith("8")) {
     return {
-      seriesId: parseInt(digits.slice(1, 8), 10),
-      season: parseInt(digits.slice(8, 11), 10),
-      episode: parseInt(digits.slice(11, 15), 10),
+      seriesId: parseInt(digits.slice(1, -7), 10),
+      season: parseInt(digits.slice(-7, -4), 10),
+      episode: parseInt(digits.slice(-4), 10),
     };
   }
 
@@ -625,24 +649,64 @@ async function fetchVodCategoryItems(categoryId, apiKey, { maxPages = 6, today =
  */
 async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageParam = false, catalogLoader = null) {
   try {
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const livePage = Math.min(500, safePage);
     const today = new Date().toISOString().split("T")[0];
     let results = [];
     let totalCount = null;
 
     if (search && search.trim()) {
-      const pagesToFetch = hasPageParam ? [page] : [1, 2, 3];
+      const catalog = await resolveCatalog("vod", catalogLoader);
+      const catKey = String(categoryId || "");
+      const hasCatFilter = !isAllCategory(categoryId);
+
+      // When filtering search by category_id and catalog is available, strictly scope to that category
+      if (hasCatFilter && catalog) {
+        const catIds = catalog.byCategory?.[catKey];
+        if (!Array.isArray(catIds)) {
+          const empty = [];
+          Object.defineProperty(empty, "_totalCount", { value: 0, enumerable: false });
+          return empty;
+        }
+        const q = search.trim().toLowerCase();
+        const catItems = [];
+        for (const id of catIds) {
+          const item = catalog.itemById?.get(Number(id));
+          if (item && String(item.title || item.name || "").toLowerCase().includes(q)) {
+            catItems.push({ ...item, category_id: catKey });
+          }
+        }
+        const sliced = hasPageParam ? catItems.slice((safePage - 1) * 20, safePage * 20) : catItems;
+        const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
+        const out = sliced.map((it, idx) => ({ ...it, num: baseNum + idx + 1 }));
+        Object.defineProperty(out, "_totalCount", { value: catItems.length, enumerable: false });
+        return out;
+      }
+
+      const pagesToFetch = hasPageParam ? [livePage] : [1, 2, 3];
       const responses = await settledValues(
         pagesToFetch.map(p => fetchTmdb("/search/movie", { query: search.trim(), page: String(p) }, apiKey))
       );
       if (hasPageParam) {
         totalCount = Math.min(10000, Number(responses[0]?.total_results || 0));
       }
-      results = dedupeById(responses.flatMap(r => r?.results || []));
-      if (!results.length) {
-        const catalog = await resolveCatalog("vod", catalogLoader);
+      results = dedupeById(responses.flatMap(r => r?.results || []))
+        .filter(m => isReleasedDate(m.release_date, today));
+      if (catalog?.itemById) {
+        results = results.map(m => {
+          const catItem = catalog.itemById.get(Number(m.id));
+          if (!catItem) return m;
+          return {
+            ...m,
+            _assignedCatId: catItem.category_id,
+            _categoryIdsSet: Array.isArray(catItem.category_ids) ? new Set(catItem.category_ids) : null,
+          };
+        });
+      }
+      if (!results.length && !hasCatFilter) {
         const localHits = searchLocalCatalog(catalog, search);
-        const sliced = hasPageParam ? localHits.slice((page - 1) * 20, page * 20) : localHits;
-        const baseNum = hasPageParam ? (page - 1) * 20 : 0;
+        const sliced = hasPageParam ? localHits.slice((safePage - 1) * 20, safePage * 20) : localHits;
+        const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
         const out = sliced.map((it, idx) => ({ ...it, num: baseNum + idx + 1 }));
         Object.defineProperty(out, "_totalCount", { value: localHits.length, enumerable: false });
         return out;
@@ -651,7 +715,7 @@ async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageP
       const catalog = await resolveCatalog("vod", catalogLoader);
       const catKey = String(categoryId || "");
       if (catalog && (isAllCategory(categoryId) || Array.isArray(catalog.byCategory?.[catKey]))) {
-        return serveFromCatalog(catalog, categoryId, page, hasPageParam);
+        return serveFromCatalog(catalog, categoryId, safePage, hasPageParam);
       }
 
       if (hasPageParam) {
@@ -661,7 +725,7 @@ async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageP
             const unique = (await fetchSpecialVodCategory(catDef.query.special, apiKey))
               .filter(m => isReleasedDate(m.release_date, today));
             totalCount = unique.length;
-            results = unique.slice((page - 1) * 20, page * 20);
+            results = unique.slice((safePage - 1) * 20, safePage * 20);
           } else {
             let endpoint = "/discover/movie";
             let baseParams = { sort_by: "primary_release_date.desc", "primary_release_date.lte": today, "vote_count.gte": "5" };
@@ -672,12 +736,12 @@ async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageP
             } else {
               baseParams.with_genres = catKey;
             }
-            const json = await fetchTmdb(endpoint, { ...baseParams, page: String(page) }, apiKey);
+            const json = await fetchTmdb(endpoint, { ...baseParams, page: String(livePage) }, apiKey);
             results = json?.results || [];
             totalCount = Math.min(10000, Number(json?.total_results || results.length));
           }
         } else {
-          const json = await fetchTmdb("/discover/movie", { sort_by: "primary_release_date.desc", "primary_release_date.lte": today, "vote_count.gte": "5", page: String(page) }, apiKey);
+          const json = await fetchTmdb("/discover/movie", { sort_by: "primary_release_date.desc", "primary_release_date.lte": today, "vote_count.gte": "5", page: String(livePage) }, apiKey);
           results = json?.results || [];
           totalCount = Math.min(10000, Number(json?.total_results || results.length));
         }
@@ -706,7 +770,7 @@ async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageP
       }
     }
 
-    const baseNum = hasPageParam ? (page - 1) * 20 : 0;
+    const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
     const mapped = results.map((m, idx) => {
       const year = m.release_date ? m.release_date.substring(0, 4) : "";
       let primaryCatId = m._assignedCatId || "2026";
@@ -735,8 +799,12 @@ async function getVodStreams(categoryId, apiKey, page = 1, search = "", hasPageP
  */
 async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
   try {
+    const cleanId = String(tmdbId ?? "").trim();
+    if (!/^\d+$/.test(cleanId)) {
+      return {};
+    }
     const [tmdbRes, catalogRes] = await Promise.allSettled([
-      fetchTmdb(`/movie/${tmdbId}`, { append_to_response: "credits,translations" }, apiKey),
+      fetchTmdb(`/movie/${cleanId}`, { append_to_response: "credits,translations" }, apiKey),
       resolveCatalog("vod", catalogLoader),
     ]);
     const catalog = catalogRes.status === "fulfilled" ? catalogRes.value : null;
@@ -744,16 +812,20 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
 
     if (tmdbRes.status !== "fulfilled" || !tmdbRes.value) {
       if (tmdbRes.status === "rejected") {
-        console.warn(`TMDb live lookup skipped/failed for VOD ${tmdbId}: ${tmdbRes.reason?.message || "unknown"}`);
+        console.warn(`TMDb live lookup skipped/failed for VOD ${cleanId}: ${tmdbRes.reason?.message || "unknown"}`);
       }
       if (!catalogItem) return {};
       const title = catalogItem.title || catalogItem.name || "Movie";
       const year = catalogItem.year || "";
       const icon = catalogItem.stream_icon || "";
+      const catId = String(catalogItem.category_id || (CURATED_YEARS.has(year) ? year : "1006"));
+      const catIds = Array.isArray(catalogItem.category_ids) && catalogItem.category_ids.length
+        ? catalogItem.category_ids
+        : [Number(catId)];
       return {
         info: {
-          kinopoisk_url: `https://www.themoviedb.org/movie/${tmdbId}`,
-          tmdb_id: tmdbId,
+          kinopoisk_url: `https://www.themoviedb.org/movie/${cleanId}`,
+          tmdb_id: String(cleanId),
           name: title,
           o_name: title,
           cover_big: icon,
@@ -761,9 +833,12 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
           backdrop_path: [],
           release_date: year ? `${year}-01-01` : "",
           releasedate: year ? `${year}-01-01` : "",
-          episode_run_time: "120",
-          duration: "120 min",
-          duration_secs: 7200,
+          episode_run_time: "",
+          duration: "",
+          duration_secs: 0,
+          video: {},
+          audio: {},
+          bitrate: 0,
           youtube_trailer: "",
           director: "",
           actors: "",
@@ -773,18 +848,19 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
           age: "",
           country: "",
           genre: "",
-          rating: String(catalogItem.rating || 0),
+          rating: formatRating(catalogItem.rating),
           rating_5based: Number(catalogItem.rating_5based || 0),
           rating_count_kinopoisk: 0,
           subtitles: [],
         },
         movie_data: {
-          stream_id: Number(catalogItem.stream_id || tmdbId),
+          stream_id: Number(catalogItem.stream_id || cleanId),
           name: catalogItem.name || (year ? `${title} (${year})` : title),
           title,
           year,
           added: catalogItem.added || String(Math.floor(Date.now() / 1000)),
-          category_id: catalogItem.category_id || (CURATED_YEARS.has(year) ? year : "1006"),
+          category_id: catId,
+          category_ids: catIds,
           container_extension: "mp4",
           custom_sid: "",
           direct_source: "",
@@ -797,6 +873,11 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
     const cast = (m.credits?.cast || []).slice(0, 5).map(c => c.name).join(", ");
     const director = (m.credits?.crew || []).find(c => c.job === "Director")?.name || "";
     const genre = (m.genres || []).map(g => g.name).join(", ");
+    const runtime = Number(m.runtime || 0);
+    const catId = String(catalogItem?.category_id || (CURATED_YEARS.has(year) ? year : "1006"));
+    const catIds = Array.isArray(catalogItem?.category_ids) && catalogItem.category_ids.length
+      ? catalogItem.category_ids
+      : [Number(catId)];
 
     // Prefer Vietnamese translation for description/plot if available; fallback to English
     const viOverview = m.translations?.translations?.find(t => t.iso_639_1 === "vi")?.data?.overview;
@@ -804,8 +885,8 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
 
     return {
       info: {
-        kinopoisk_url: `https://www.themoviedb.org/movie/${tmdbId}`,
-        tmdb_id: tmdbId,
+        kinopoisk_url: `https://www.themoviedb.org/movie/${m.id}`,
+        tmdb_id: String(m.id),
         name: m.title, // English title for easy subtitle search
         o_name: m.original_title,
         cover_big: m.poster_path ? `${TMDB_IMAGE_BASE}/w780${m.poster_path}` : "",
@@ -813,9 +894,12 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
         backdrop_path: m.backdrop_path ? [`${TMDB_IMAGE_BASE}/w1280${m.backdrop_path}`] : [],
         release_date: m.release_date || "",
         releasedate: m.release_date || "",
-        episode_run_time: m.runtime ? String(m.runtime) : "120",
-        duration: m.runtime ? `${m.runtime} min` : "120 min",
-        duration_secs: (m.runtime || 120) * 60,
+        episode_run_time: runtime > 0 ? String(runtime) : "",
+        duration: formatDurationHms(runtime),
+        duration_secs: runtime > 0 ? runtime * 60 : 0,
+        video: {},
+        audio: {},
+        bitrate: 0,
         youtube_trailer: "",
         director,
         actors: cast,
@@ -825,7 +909,7 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
         age: "",
         country: (m.production_countries || []).map(c => c.name).join(", "),
         genre,
-        rating: String(m.vote_average || 0),
+        rating: formatRating(m.vote_average),
         rating_5based: Number(((m.vote_average || 0) / 2).toFixed(1)),
         rating_count_kinopoisk: m.vote_count || 0,
         subtitles: [],
@@ -835,8 +919,9 @@ async function getVodInfo(tmdbId, apiKey, catalogLoader = null) {
         name: year ? `${m.title} (${year})` : m.title,
         title: m.title,
         year,
-        added: catalogItem?.added || String(Math.floor(Date.now() / 1000)),
-        category_id: catalogItem?.category_id || (CURATED_YEARS.has(year) ? year : "1006"),
+        added: catalogItem?.added || dateToUnixTs(m.release_date, Math.floor(Date.now() / 1000)),
+        category_id: catId,
+        category_ids: catIds,
         container_extension: "mp4",
         custom_sid: "",
         direct_source: "",
@@ -991,24 +1076,64 @@ async function fetchSeriesCategoryItems(categoryId, apiKey, { maxPages = 6, toda
  */
 async function getSeriesStreams(categoryId, apiKey, page = 1, search = "", hasPageParam = false, catalogLoader = null) {
   try {
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const livePage = Math.min(500, safePage);
     const today = new Date().toISOString().split("T")[0];
     let results = [];
     let totalCount = null;
 
     if (search && search.trim()) {
-      const pagesToFetch = hasPageParam ? [page] : [1, 2, 3];
+      const catalog = await resolveCatalog("series", catalogLoader);
+      const catKey = String(categoryId || "");
+      const hasCatFilter = !isAllCategory(categoryId);
+
+      // When filtering search by category_id and catalog is available, strictly scope to that category
+      if (hasCatFilter && catalog) {
+        const catIds = catalog.byCategory?.[catKey];
+        if (!Array.isArray(catIds)) {
+          const empty = [];
+          Object.defineProperty(empty, "_totalCount", { value: 0, enumerable: false });
+          return empty;
+        }
+        const q = search.trim().toLowerCase();
+        const catItems = [];
+        for (const id of catIds) {
+          const item = catalog.itemById?.get(Number(id));
+          if (item && String(item.title || item.name || "").toLowerCase().includes(q)) {
+            catItems.push({ ...item, category_id: catKey });
+          }
+        }
+        const sliced = hasPageParam ? catItems.slice((safePage - 1) * 20, safePage * 20) : catItems;
+        const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
+        const out = sliced.map((it, idx) => ({ ...it, num: baseNum + idx + 1 }));
+        Object.defineProperty(out, "_totalCount", { value: catItems.length, enumerable: false });
+        return out;
+      }
+
+      const pagesToFetch = hasPageParam ? [livePage] : [1, 2, 3];
       const responses = await settledValues(
         pagesToFetch.map(p => fetchTmdb("/search/tv", { query: search.trim(), page: String(p) }, apiKey))
       );
       if (hasPageParam) {
         totalCount = Math.min(10000, Number(responses[0]?.total_results || 0));
       }
-      results = dedupeById(responses.flatMap(r => r?.results || []));
-      if (!results.length) {
-        const catalog = await resolveCatalog("series", catalogLoader);
+      results = dedupeById(responses.flatMap(r => r?.results || []))
+        .filter(s => isReleasedDate(s.first_air_date, today));
+      if (catalog?.itemById) {
+        results = results.map(s => {
+          const catItem = catalog.itemById.get(Number(s.id));
+          if (!catItem) return s;
+          return {
+            ...s,
+            _assignedCatId: catItem.category_id,
+            _categoryIdsSet: Array.isArray(catItem.category_ids) ? new Set(catItem.category_ids) : null,
+          };
+        });
+      }
+      if (!results.length && !hasCatFilter) {
         const localHits = searchLocalCatalog(catalog, search);
-        const sliced = hasPageParam ? localHits.slice((page - 1) * 20, page * 20) : localHits;
-        const baseNum = hasPageParam ? (page - 1) * 20 : 0;
+        const sliced = hasPageParam ? localHits.slice((safePage - 1) * 20, safePage * 20) : localHits;
+        const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
         const out = sliced.map((it, idx) => ({ ...it, num: baseNum + idx + 1 }));
         Object.defineProperty(out, "_totalCount", { value: localHits.length, enumerable: false });
         return out;
@@ -1017,7 +1142,7 @@ async function getSeriesStreams(categoryId, apiKey, page = 1, search = "", hasPa
       const catalog = await resolveCatalog("series", catalogLoader);
       const catKey = String(categoryId || "");
       if (catalog && (isAllCategory(categoryId) || Array.isArray(catalog.byCategory?.[catKey]))) {
-        return serveFromCatalog(catalog, categoryId, page, hasPageParam);
+        return serveFromCatalog(catalog, categoryId, safePage, hasPageParam);
       }
 
       if (hasPageParam) {
@@ -1027,7 +1152,7 @@ async function getSeriesStreams(categoryId, apiKey, page = 1, search = "", hasPa
             const unique = (await fetchSpecialSeriesCategory(catDef.query.special, apiKey))
               .filter(s => !s.first_air_date || isReleasedDate(s.first_air_date, today));
             totalCount = unique.length;
-            results = unique.slice((page - 1) * 20, page * 20);
+            results = unique.slice((safePage - 1) * 20, safePage * 20);
           } else {
             let endpoint = "/discover/tv";
             let baseParams = { sort_by: "first_air_date.desc", "first_air_date.lte": today, "vote_count.gte": "5" };
@@ -1038,12 +1163,12 @@ async function getSeriesStreams(categoryId, apiKey, page = 1, search = "", hasPa
             } else {
               baseParams.with_genres = catKey;
             }
-            const json = await fetchTmdb(endpoint, { ...baseParams, page: String(page) }, apiKey);
+            const json = await fetchTmdb(endpoint, { ...baseParams, page: String(livePage) }, apiKey);
             results = json?.results || [];
             totalCount = Math.min(10000, Number(json?.total_results || results.length));
           }
         } else {
-          const json = await fetchTmdb("/discover/tv", { sort_by: "first_air_date.desc", "first_air_date.lte": today, "vote_count.gte": "5", page: String(page) }, apiKey);
+          const json = await fetchTmdb("/discover/tv", { sort_by: "first_air_date.desc", "first_air_date.lte": today, "vote_count.gte": "5", page: String(livePage) }, apiKey);
           results = json?.results || [];
           totalCount = Math.min(10000, Number(json?.total_results || results.length));
         }
@@ -1083,7 +1208,7 @@ async function getSeriesStreams(categoryId, apiKey, page = 1, search = "", hasPa
       }
     }
 
-    const baseNum = hasPageParam ? (page - 1) * 20 : 0;
+    const baseNum = hasPageParam ? (safePage - 1) * 20 : 0;
     const mapped = results.map((s, idx) => {
       const year = s.first_air_date ? s.first_air_date.substring(0, 4) : "";
       let primaryCatId = s._assignedCatId || "2026";
@@ -1188,8 +1313,12 @@ async function buildFullSeriesCatalog(apiKey) {
  */
 async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
   try {
+    const cleanId = String(seriesId ?? "").trim();
+    if (!/^\d+$/.test(cleanId)) {
+      return {};
+    }
     const [tmdbRes, catalogRes] = await Promise.allSettled([
-      fetchTmdb(`/tv/${seriesId}`, { append_to_response: "credits,translations" }, apiKey),
+      fetchTmdb(`/tv/${cleanId}`, { append_to_response: "credits,translations" }, apiKey),
       resolveCatalog("series", catalogLoader),
     ]);
     const catalog = catalogRes.status === "fulfilled" ? catalogRes.value : null;
@@ -1197,15 +1326,17 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
 
     if (tmdbRes.status !== "fulfilled" || !tmdbRes.value) {
       if (tmdbRes.status === "rejected") {
-        console.warn(`TMDb live lookup skipped/failed for Series ${seriesId}: ${tmdbRes.reason?.message || "unknown"}`);
+        console.warn(`TMDb live lookup skipped/failed for Series ${cleanId}: ${tmdbRes.reason?.message || "unknown"}`);
       }
       if (!catalogItem) return {};
-      const epId = encodeEpisodeId(Number(seriesId), 1, 1);
+      const epId = encodeEpisodeId(Number(cleanId), 1, 1);
+      const releaseDate = catalogItem.releaseDate || "";
+      const addedTs = catalogItem.added || dateToUnixTs(releaseDate, Math.floor(Date.now() / 1000));
       return {
         seasons: [{
-          air_date: catalogItem.releaseDate || "",
+          air_date: releaseDate,
           episode_count: 1,
-          id: Number(seriesId),
+          id: Number(cleanId),
           name: "Season 1",
           overview: catalogItem.plot || "",
           season_number: 1,
@@ -1213,19 +1344,21 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
           cover_big: catalogItem.cover || "",
         }],
         info: {
+          tmdb_id: String(cleanId),
           name: catalogItem.name || catalogItem.title || "Series",
           cover: catalogItem.cover || "",
           plot: catalogItem.plot || "",
           cast: catalogItem.cast || "",
           director: catalogItem.director || "",
           genre: catalogItem.genre || "",
-          releaseDate: catalogItem.releaseDate || "",
-          last_modified: catalogItem.last_modified || String(Math.floor(Date.now() / 1000)),
-          rating: String(catalogItem.rating || 0),
+          releaseDate,
+          releasedate: releaseDate,
+          last_modified: catalogItem.last_modified || addedTs,
+          rating: formatRating(catalogItem.rating),
           rating_5based: Number(catalogItem.rating_5based || 0),
           backdrop_path: catalogItem.backdrop_path || [],
           youtube_trailer: "",
-          episode_run_time: catalogItem.episode_run_time || "45",
+          episode_run_time: catalogItem.episode_run_time || "",
           category_id: catalogItem.category_id || "1006",
         },
         episodes: {
@@ -1237,19 +1370,24 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
             info: {
               name: "Episode 1",
               overview: catalogItem.plot || "",
-              duration_secs: 2700,
-              duration: "45 min",
+              plot: catalogItem.plot || "",
+              air_date: releaseDate,
+              releasedate: releaseDate,
+              movie_image: catalogItem.cover || "",
+              duration_secs: 0,
+              duration: "",
               video: {},
               audio: {},
               bitrate: 0,
               rating: Number(catalogItem.rating || 0),
               season: 1,
-              tmdb_id: Number(seriesId),
-              series_id: seriesId,
+              episode: 1,
+              tmdb_id: Number(cleanId),
+              series_id: Number(cleanId),
               subtitles: [],
             },
             custom_sid: "",
-            added: catalogItem.added || String(Math.floor(Date.now() / 1000)),
+            added: addedTs,
             season: 1,
             direct_source: "",
           }],
@@ -1260,6 +1398,7 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
     const s = tmdbRes.value;
     const year = s.first_air_date ? s.first_air_date.substring(0, 4) : "";
     const cast = (s.credits?.cast || []).slice(0, 5).map(c => c.name).join(", ");
+    const director = (s.created_by || []).map(c => c.name).join(", ");
     const genre = (s.genres || []).map(g => g.name).join(", ");
 
     // Prefer Vietnamese translation for description/plot if available; fallback to English
@@ -1268,9 +1407,14 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
 
     const seasons = [];
     const episodes = {};
+    let detectedEpRuntime = (Array.isArray(s.episode_run_time) && s.episode_run_time[0] > 0)
+      ? Number(s.episode_run_time[0])
+      : 0;
 
-    // Filter valid regular seasons (season_number >= 1), capped at 40 to stay under CF subrequest limits
-    const validSeasons = (s.seasons || []).filter(sn => sn.season_number > 0).slice(0, 40);
+    // Filter regular seasons with episodes (season_number >= 1, episode_count !== 0), capped at 40 for CF subrequest limits
+    const validSeasons = (s.seasons || [])
+      .filter(sn => sn.season_number > 0 && sn.episode_count !== 0)
+      .slice(0, 40);
 
     for (const seasonMeta of validSeasons) {
       const sNum = seasonMeta.season_number;
@@ -1288,17 +1432,24 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
 
     // Fetch season episodes in parallel batches of 8
     const SEASON_BATCH_SIZE = 8;
+    const fallbackAddedTs = catalogItem?.added || dateToUnixTs(s.first_air_date, Math.floor(Date.now() / 1000));
+    const showDefaultRuntime = detectedEpRuntime;
     for (let i = 0; i < validSeasons.length; i += SEASON_BATCH_SIZE) {
       const batch = validSeasons.slice(i, i + SEASON_BATCH_SIZE);
       await Promise.all(batch.map(async (seasonMeta) => {
         const sNum = seasonMeta.season_number;
         try {
-          const seasonDetail = await fetchTmdb(`/tv/${seriesId}/season/${sNum}`, {}, apiKey);
+          const seasonDetail = await fetchTmdb(`/tv/${cleanId}/season/${sNum}`, {}, apiKey);
           const epList = seasonDetail.episodes || [];
 
           episodes[String(sNum)] = epList.map(ep => {
-            const epId = encodeEpisodeId(Number(seriesId), sNum, ep.episode_number);
+            const epId = encodeEpisodeId(Number(s.id), sNum, ep.episode_number);
             const epTitle = ep.name || `Episode ${ep.episode_number}`;
+            const epRuntime = Number(ep.runtime || showDefaultRuntime || 0);
+            const epAirDate = ep.air_date || "";
+            const epAdded = dateToUnixTs(epAirDate, fallbackAddedTs);
+            const epImage = ep.still_path ? `${TMDB_IMAGE_BASE}/w500${ep.still_path}` : "";
+            const epRating = ep.vote_average > 0 ? Number(ep.vote_average.toFixed(1)) : 0;
 
             return {
               id: epId,
@@ -1308,46 +1459,66 @@ async function getSeriesInfo(seriesId, apiKey, catalogLoader = null) {
               info: {
                 name: epTitle,
                 overview: ep.overview || "",
-                duration_secs: (ep.runtime || 45) * 60,
-                duration: `${ep.runtime || 45} min`,
+                plot: ep.overview || "",
+                air_date: epAirDate,
+                releasedate: epAirDate,
+                movie_image: epImage,
+                duration_secs: epRuntime > 0 ? epRuntime * 60 : 0,
+                duration: formatDurationHms(epRuntime),
                 video: {},
                 audio: {},
                 bitrate: 0,
-                rating: ep.vote_average || 0,
+                rating: epRating,
                 season: sNum,
+                episode: ep.episode_number,
                 tmdb_id: ep.id,
-                series_id: seriesId,
+                series_id: Number(s.id),
                 subtitles: [],
               },
               custom_sid: "",
-              added: String(Math.floor(Date.now() / 1000)),
+              added: epAdded,
               season: sNum,
               direct_source: "",
             };
           });
         } catch (epErr) {
-          console.warn(`Could not load episodes for series ${seriesId} S${sNum}:`, epErr.message);
+          console.warn(`Could not load episodes for series ${cleanId} S${sNum}:`, epErr.message);
           episodes[String(sNum)] = [];
         }
       }));
     }
 
+    // Derive default episode runtime deterministically in season order if TMDB omits show-level runtime
+    if (!detectedEpRuntime) {
+      for (const seasonMeta of validSeasons) {
+        const epWithRuntime = (episodes[String(seasonMeta.season_number)] || []).find(
+          ep => ep?.info?.duration_secs > 0
+        );
+        if (epWithRuntime) {
+          detectedEpRuntime = Math.round(epWithRuntime.info.duration_secs / 60);
+          break;
+        }
+      }
+    }
+
     return {
       seasons,
       info: {
+        tmdb_id: String(s.id),
         name: year ? `${s.name} (${year})` : s.name,
         cover: s.poster_path ? `${TMDB_IMAGE_BASE}/w500${s.poster_path}` : "",
         plot: overview,
         cast,
-        director: "",
+        director,
         genre,
         releaseDate: s.first_air_date || "",
-        last_modified: catalogItem?.last_modified || String(Math.floor(Date.now() / 1000)),
-        rating: String(s.vote_average || 0),
+        releasedate: s.first_air_date || "",
+        last_modified: catalogItem?.last_modified || fallbackAddedTs,
+        rating: formatRating(s.vote_average),
         rating_5based: Number(((s.vote_average || 0) / 2).toFixed(1)),
         backdrop_path: s.backdrop_path ? [`${TMDB_IMAGE_BASE}/w1280${s.backdrop_path}`] : [],
         youtube_trailer: "",
-        episode_run_time: "45",
+        episode_run_time: detectedEpRuntime > 0 ? String(detectedEpRuntime) : "",
         category_id: catalogItem?.category_id || (CURATED_YEARS.has(year) ? year : "1006"),
       },
       episodes,

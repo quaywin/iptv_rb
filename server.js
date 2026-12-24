@@ -1,8 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const config = require("./config");
-const { getRouteHandler } = require("./routes");
-const { handleXtreamRequest } = require("./xtream");
+const { handleXtreamRequest, sanitizeLogUrl } = require("./xtream");
 const { hasM3uStreams, isValidM3u, getPlaylistCacheTtl } = require("./utils/helpers");
 
 const DATA_DIR = path.join(__dirname, "data");
@@ -93,9 +92,9 @@ const server = Bun.serve({
     const url = new URL(req.url);
     const ua = req.headers.get("user-agent") || "none";
     const timeStr = new Date().toISOString().substring(11, 19);
-    console.log(`[HTTP ${timeStr}] ${req.method} ${url.pathname}${url.search} | UA: ${ua}`);
+    console.log(`[HTTP ${timeStr}] ${req.method} ${sanitizeLogUrl(url)} | UA: ${ua}`);
 
-    // 1. Handle Xtream Codes API and streams
+    // Handle Xtream Codes API and streams only
     try {
       const xtreamRes = await handleXtreamRequest({
         req,
@@ -111,64 +110,20 @@ const server = Bun.serve({
       return new Response("Xtream Internal Error", { status: 500 });
     }
 
-    // 2. Handle standard M3U playlist routes
-    const route = getRouteHandler(url.pathname);
-
-    if (!route) {
-      console.warn(`[HTTP:404 ${timeStr}] ⚠️ Unsupported / Unhandled route: ${req.method} ${url.pathname}${url.search} | UA: "${ua}"`);
-      return new Response("Not Found", { status: 404 });
-    }
-
-    try {
-      const content = await getOrGeneratePlaylist(route.filename, route.generator, url.pathname);
-
-      if (!content?.trim()) {
-        return new Response("No playlist available", { status: 404 });
-      }
-
-      const routeTtl = getPlaylistCacheTtl(route.filename, BASE_CACHE_TTL_SEC);
-      const maxAge = hasM3uStreams(content) ? routeTtl : Math.min(routeTtl, 60);
-
-      return new Response(content, {
-        headers: {
-          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${route.filename}"`,
-          "Access-Control-Allow-Origin": "*",
-          "Cache-Control": `public, max-age=${maxAge}`,
-          "Cloudflare-CDN-Cache-Control": `max-age=${maxAge}`
-        }
-      });
-    } catch (error) {
-      console.error("Playlist error:", error);
-      return new Response("Error generating playlist", { status: 500 });
-    }
+    console.warn(`[HTTP:404 ${timeStr}] ⚠️ Unsupported / Non-Xtream route: ${req.method} ${sanitizeLogUrl(url)} | UA: "${ua}"`);
+    return new Response("Not Found", { status: 404 });
   },
   idleTimeout: 30,
 });
 
-console.log(`IPTV Server is running at http://localhost:${server.port}`);
-console.log(`--- M3U Playlists ---`);
-console.log(`- STRM:     http://localhost:${server.port}/strm`);
-console.log(`- PPV:      http://localhost:${server.port}/ppv`);
-console.log(`- GK:       http://localhost:${server.port}/gk`);
-console.log(`- TIM:      http://localhost:${server.port}/tim`);
-console.log(`- CHANNEL:  http://localhost:${server.port}/channel`);
-console.log(`- CHANNEL2: http://localhost:${server.port}/channel2`);
-console.log(`- CHANNEL3: http://localhost:${server.port}/channel3`);
-console.log(`- CHANNEL4: http://localhost:${server.port}/channel4`);
-console.log(`- CHANNEL5: http://localhost:${server.port}/channel5`);
-console.log(`- CDN:      http://localhost:${server.port}/cdn`);
-console.log(`- 247:      http://localhost:${server.port}/247`);
-console.log(`- DAM:      http://localhost:${server.port}/dam`);
-console.log(`- PIT:      http://localhost:${server.port}/pit`);
-console.log(`- CINE:     http://localhost:${server.port}/cine`);
-console.log(`- SPORTS:   http://localhost:${server.port}/sports`);
-console.log(`- ALL:      http://localhost:${server.port}/all`);
-console.log(`--- EPG (Electronic Program Guide) ---`);
-console.log(`- Default:  http://localhost:${server.port}/epg`);
-console.log(`- Channel:  http://localhost:${server.port}/channel/epg`);
-console.log(`- XMLTV:    http://localhost:${server.port}/xmltv.php`);
+console.log(`IPTV Server is running at http://localhost:${server.port} (Xtream-only mode)`);
 console.log(`--- Xtream Codes API ---`);
 console.log(`- API URL:  http://localhost:${server.port}/player_api.php`);
-console.log(`- Users:    Use provider name as username (e.g. "channel5", "cdn", "channel4", "strm", "247", "dam", "all")`);
-console.log(`- Password: "${config.xtreamPassword || "(any)"}" (configurable via XTREAM_PASSWORD)`);
+console.log(`- XMLTV:    http://localhost:${server.port}/xmltv.php (auth required)`);
+if (config.xtreamUsers) {
+  console.log(`- Auth:     XTREAM_USERS strict mode enabled (direct provider logins disabled)`);
+} else if (config.xtreamPassword) {
+  console.log(`- Auth:     Provider username + XTREAM_PASSWORD`);
+} else {
+  console.warn(`- Auth:     ⚠️ Neither XTREAM_USERS nor XTREAM_PASSWORD is set; all logins will be rejected`);
+}

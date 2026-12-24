@@ -1,5 +1,4 @@
-const { getRouteHandler } = require("../routes.js");
-const { handleXtreamRequest } = require("../xtream.js");
+const { handleXtreamRequest, sanitizeLogUrl } = require("../xtream.js");
 const { indexCatalog } = require("../providers/tmdb.js");
 const { hasM3uStreams, isValidM3u, getPlaylistCacheTtl } = require("../utils/helpers.js");
 
@@ -71,8 +70,8 @@ function buildRuntimeConfig(env = {}, urlOrigin = "") {
     corsOrigin: env.CORS_ORIGIN || urlOrigin || "https://iptv-140.pages.dev",
     isEdge: true,
     timezone: env.TIMEZONE,
-    xtreamPassword: env.XTREAM_PASSWORD !== undefined ? env.XTREAM_PASSWORD : "iptv",
-    xtreamUsers: env.XTREAM_USERS || "",
+    xtreamPassword: env.XTREAM_PASSWORD ? String(env.XTREAM_PASSWORD).trim() : "",
+    xtreamUsers: env.XTREAM_USERS ? String(env.XTREAM_USERS).trim() : "",
     tmdbApiKey: env.TMDB_API_KEY || "",
     vodResolverUrl: env.VOD_RESOLVER_URL || "",
     seriesResolverUrl: env.SERIES_RESOLVER_URL || "",
@@ -183,18 +182,18 @@ function createEdgeCacheAdapter(waitUntil) {
 export async function onRequest(context) {
   const { request, env, waitUntil } = context;
   const url = new URL(request.url);
-  if ((url.pathname.startsWith("/catalog/") || url.pathname === "/robots.txt") && typeof context.next === "function") {
+  if (url.pathname === "/robots.txt" && typeof context.next === "function") {
     return context.next();
   }
   const ua = request.headers.get("user-agent") || "none";
   const clientIp = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "";
   const timeStr = new Date().toISOString().substring(11, 19);
-  console.log(`[HTTP ${timeStr}] ${request.method} ${url.pathname}${url.search} | UA: "${ua}"${clientIp ? " | IP: " + clientIp : ""}`);
+  console.log(`[HTTP ${timeStr}] ${request.method} ${sanitizeLogUrl(url)} | UA: "${ua}"${clientIp ? " | IP: " + clientIp : ""}`);
   const runtimeConfig = buildRuntimeConfig(env, url.origin);
   const edgeCache = createEdgeCacheAdapter(waitUntil);
   const catalogLoader = createEdgeCatalogLoader(env, url.origin);
 
-  // 1. Handle Xtream Codes API and streams
+  // Handle Xtream Codes API and streams only
   try {
     const xtreamRes = await handleXtreamRequest({
       req: request,
@@ -214,41 +213,6 @@ export async function onRequest(context) {
     return new Response("Xtream Internal Error", { status: 500 });
   }
 
-  // 2. Handle standard M3U playlist routes
-  const route = getRouteHandler(url.pathname);
-
-  if (!route) {
-    console.warn(`[HTTP:404 ${timeStr}] ⚠️ Unsupported / Unhandled route: ${request.method} ${url.pathname}${url.search} | UA: "${ua}"${clientIp ? " | IP: " + clientIp : ""}`);
-    return new Response("Not Found", { status: 404 });
-  }
-
-  try {
-    const playlist = await getEdgeCachedPlaylist(
-      route.filename,
-      route.generator,
-      runtimeConfig,
-      url.origin,
-      waitUntil
-    );
-
-    if (!isValidM3u(playlist)) {
-      return new Response("No playlist available", { status: 503 });
-    }
-
-    const cacheTtl = getPlaylistCacheTtl(route.filename, runtimeConfig.cacheTtl || 180);
-    const maxAge = hasM3uStreams(playlist) ? cacheTtl : Math.min(cacheTtl, 60);
-
-    return new Response(playlist, {
-      headers: {
-        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-        "Content-Disposition": `attachment; filename="${route.filename}"`,
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": `public, max-age=${maxAge}, s-maxage=${maxAge}`,
-        "Cloudflare-CDN-Cache-Control": `max-age=${maxAge}`,
-      },
-    });
-  } catch (error) {
-    console.error(`Error generating playlist for ${url.pathname}:`, error.message);
-    return new Response("Error generating playlist: " + error.message, { status: 500 });
-  }
+  console.warn(`[HTTP:404 ${timeStr}] ⚠️ Unsupported / Non-Xtream route: ${request.method} ${sanitizeLogUrl(url)} | UA: "${ua}"${clientIp ? " | IP: " + clientIp : ""}`);
+  return new Response("Not Found", { status: 404 });
 }

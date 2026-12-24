@@ -345,46 +345,69 @@ function parseM3uToXtream(m3uContent) {
 }
 
 /**
- * Authenticate username and password, resolve target provider key
+ * Constant-time UTF-8 string comparison to avoid timing side-channels on password checks.
+ */
+function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const ab = enc.encode(String(a));
+  const bb = enc.encode(String(b));
+  const maxLen = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (ab[i] || 0) ^ (bb[i] || 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Authenticate username and password, resolve target provider key.
+ * Fail-closed: empty passwords are always rejected, no hardcoded default password is used,
+ * and when XTREAM_USERS is configured, direct provider-name logins are disabled.
  */
 function authenticateUser(username, password, cfg) {
-  if (!username) {
-    return { valid: false, error: "Missing username" };
+  const u = String(username || "").trim();
+  const p = String(password || "").trim();
+  if (!u || !p) {
+    return { valid: false, error: "Invalid credentials" };
   }
 
-  const u = String(username).trim();
-  const p = String(password || "").trim();
-
-  // 1. Check custom user mapping in XTREAM_USERS (format: user1:pass1:provider1,user2:pass2:provider2)
-  const usersConfig = cfg.xtreamUsers || "";
+  // 1. Strict custom user mapping in XTREAM_USERS (format: user1:pass1:provider1,user2:pass2:provider2)
+  // Splits on the first and last colon so passwords containing ":" are supported.
+  const usersConfig = String(cfg?.xtreamUsers || "").trim();
   if (usersConfig) {
     const pairs = usersConfig.split(",").map(s => s.trim()).filter(Boolean);
     for (const pair of pairs) {
-      const [confUser, confPass, confProvider] = pair.split(":").map(s => s.trim());
-      if (confUser && confUser.toLowerCase() === u.toLowerCase()) {
-        if (confPass && confPass !== p) {
-          return { valid: false, error: "Invalid password" };
+      const firstColon = pair.indexOf(":");
+      if (firstColon === -1) continue;
+      const lastColon = pair.lastIndexOf(":");
+      const confUser = pair.slice(0, firstColon).trim();
+      const confPass = (lastColon > firstColon ? pair.slice(firstColon + 1, lastColon) : pair.slice(firstColon + 1)).trim();
+      const confProvider = (lastColon > firstColon ? pair.slice(lastColon + 1) : "").trim();
+      if (!confUser || !confPass) continue;
+      if (confUser.toLowerCase() === u.toLowerCase()) {
+        if (!timingSafeEqualStr(confPass, p)) {
+          return { valid: false, error: "Invalid credentials" };
         }
         const resolvedProvider = confProvider ? confProvider.toLowerCase() : "all";
         if (!PROVIDER_MAP[resolvedProvider]) {
-          return { valid: false, error: `Configured provider "${confProvider}" is invalid` };
+          return { valid: false, error: "Invalid credentials" };
         }
         return { valid: true, provider: resolvedProvider, username: confUser };
       }
     }
+    return { valid: false, error: "Invalid credentials" };
   }
 
-  // 2. Direct provider mapping: username is provider name
+  // 2. Direct provider mapping (only when XTREAM_USERS is not configured and XTREAM_PASSWORD is non-empty)
+  const expectedPassword = String(cfg?.xtreamPassword || "").trim();
+  if (!expectedPassword) {
+    return { valid: false, error: "Invalid credentials" };
+  }
+
   const providerKey = u.toLowerCase();
   const providerDef = PROVIDER_MAP[providerKey];
-  if (!providerDef) {
-    return { valid: false, error: `Provider "${u}" not found` };
-  }
-
-  // Check password against global XTREAM_PASSWORD
-  const expectedPassword = cfg.xtreamPassword !== undefined ? String(cfg.xtreamPassword).trim() : "iptv";
-  if (expectedPassword && p !== expectedPassword) {
-    return { valid: false, error: "Invalid password" };
+  if (!providerDef || !timingSafeEqualStr(expectedPassword, p)) {
+    return { valid: false, error: "Invalid credentials" };
   }
 
   return { valid: true, provider: providerKey, username: u };
@@ -435,15 +458,71 @@ async function getOrLoadXtreamData(providerKey, getOrGeneratePlaylist, cfg) {
 }
 
 /**
- * Standard CORS headers for Xtream endpoints
+ * Build CORS headers restricted to the configured origin (never falls back to wildcard "*").
  */
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
-};
+function getCorsHeaders(cfg) {
+  const origin = String(cfg?.corsOrigin || defaultConfig.corsOrigin || "https://iptv-140.pages.dev").trim();
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
+    "Vary": "Origin",
+  };
+}
 
 const RESERVED_ROOT_SEGMENTS = new Set(["live", "movie", "vod", "series", "api"]);
+const STREAM_PREFIX_SEGMENTS = new Set(["live", "movie", "vod", "series"]);
+
+function safeDecodeSegment(value) {
+  const raw = String(value || "");
+  try {
+    return decodeURIComponent(raw);
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Redact passwords from URL pathname and query string before writing access logs.
+ */
+function sanitizeLogUrl(url) {
+  const parts = url.pathname.split("/");
+  const nonEmpty = parts.filter(Boolean);
+
+  if (nonEmpty.length >= 4 && STREAM_PREFIX_SEGMENTS.has(nonEmpty[0].toLowerCase())) {
+    let seen = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      seen++;
+      if (seen === 3) {
+        parts[i] = "***";
+        break;
+      }
+    }
+  } else if (
+    nonEmpty.length === 3 &&
+    !RESERVED_ROOT_SEGMENTS.has(nonEmpty[0].toLowerCase()) &&
+    /^\d+(?:\.(?:ts|m3u8|mp4|mkv))?$/i.test(nonEmpty[2])
+  ) {
+    let seen = 0;
+    for (let i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      seen++;
+      if (seen === 2) {
+        parts[i] = "***";
+        break;
+      }
+    }
+  }
+
+  const maskedParams = new URLSearchParams();
+  for (const [k, v] of url.searchParams.entries()) {
+    const lk = k.toLowerCase();
+    maskedParams.append(k, (lk === "password" || lk === "p") ? "***" : v);
+  }
+  const qs = maskedParams.toString();
+  return `${parts.join("/")}${qs ? `?${qs}` : ""}`;
+}
 
 function resolveServerInfo(req, url, timezone = "Asia/Ho_Chi_Minh") {
   const xfProto = req.headers.get("x-forwarded-proto")?.split(",")[0].trim();
@@ -517,17 +596,17 @@ function buildCanonicalTmdbCacheKey(origin, action, params) {
   return `${origin}/__cache/xtream/v1/tmdb/${encodeURIComponent(action)}${qs ? `?${qs}` : ""}`;
 }
 
-async function handleLiveStreamPlayback({ username, password, rawStream, config, getOrGeneratePlaylist, timeStr, userAgent }) {
+async function handleLiveStreamPlayback({ username, password, rawStream, config, getOrGeneratePlaylist, timeStr, userAgent, corsHeaders }) {
   const streamIdMatch = rawStream.match(/^(\d+)/);
   if (!streamIdMatch) {
     console.warn(`[XTREAM:UNSUPPORTED ${timeStr}] ⚠️ Invalid live stream format requested: "${rawStream}" (User: "${username}", App: "${userAgent}")`);
-    return new Response("Invalid stream id", { status: 400, headers: CORS_HEADERS });
+    return new Response("Invalid stream id", { status: 400, headers: corsHeaders });
   }
 
   const streamId = parseInt(streamIdMatch[1], 10);
   const auth = authenticateUser(username, password, config);
   if (!auth.valid) {
-    return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
+    return new Response("Unauthorized", { status: 401, headers: corsHeaders });
   }
 
   const providerKey = auth.provider;
@@ -536,14 +615,14 @@ async function handleLiveStreamPlayback({ username, password, rawStream, config,
 
   if (!targetUrl) {
     console.warn(`[XTREAM ${timeStr}] ❌ Live Stream #${streamId} not found in provider "${providerKey}"`);
-    return new Response("Stream not found or expired", { status: 404, headers: CORS_HEADERS });
+    return new Response("Stream not found or expired", { status: 404, headers: corsHeaders });
   }
 
   console.log(`[XTREAM ${timeStr}] ▶️ PLAY Live stream #${streamId} (${auth.username}) -> 302 Redirect to ${targetUrl}`);
   return new Response(null, {
     status: 302,
     headers: {
-      ...CORS_HEADERS,
+      ...corsHeaders,
       Location: targetUrl,
     },
   });
@@ -558,18 +637,14 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
   const userAgent = req.headers.get("user-agent") || "none";
   const clientIp = req.headers.get("cf-connecting-ip") || req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip") || "";
   const timeStr = new Date().toISOString().substring(11, 19);
+  const CORS_HEADERS = getCorsHeaders(config);
 
   if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  // 1. Handle /player_api.php (and /panel_api.php legacy)
-  if (
-    pathname === "/player_api.php" ||
-    pathname.endsWith("/player_api.php") ||
-    pathname === "/panel_api.php" ||
-    pathname.endsWith("/panel_api.php")
-  ) {
+  // 1. Handle /player_api.php only (legacy /panel_api.php removed)
+  if (pathname === "/player_api.php" || pathname.endsWith("/player_api.php")) {
     let params = url.searchParams;
 
     // Parse form-data or JSON body on POST requests
@@ -578,9 +653,11 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         const contentType = req.headers.get("content-type") || "";
         if (contentType.includes("application/json")) {
           const body = await req.json();
-          params = new URLSearchParams(url.searchParams);
-          for (const [k, v] of Object.entries(body)) {
-            params.set(k, String(v));
+          if (body && typeof body === "object" && !Array.isArray(body)) {
+            params = new URLSearchParams(url.searchParams);
+            for (const [k, v] of Object.entries(body)) {
+              params.set(k, String(v));
+            }
           }
         } else if (contentType.includes("multipart/form-data")) {
           const formData = await req.formData();
@@ -643,7 +720,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
           active_cons: "0",
           created_at: "1600000000",
           max_connections: "5",
-          allowed_output_formats: ["m3u8", "ts", "mp4", "mkv", "avi"],
+          allowed_output_formats: ["m3u8", "ts", "mp4", "mkv"],
         },
         server_info: resolveServerInfo(req, url, config.timezone || "Asia/Ho_Chi_Minh"),
       }, {
@@ -744,7 +821,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       const catId = getParam(params, "category_id");
       const pageRaw = getParam(params, "page");
       const hasPageParam = pageRaw !== null && pageRaw !== undefined && pageRaw !== "";
-      const page = parseInt(pageRaw || "1", 10) || 1;
+      const page = Math.max(1, parseInt(pageRaw || "1", 10) || 1);
       const search = extractSearchQuery(params);
 
       // Block bulk load-all requests when disableBulkVod applies (true, or "auto" for OwnTV).
@@ -780,7 +857,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "public, max-age=1800, s-maxage=21600",
+          "Cache-Control": streams.length > 0 ? "public, max-age=1800, s-maxage=21600" : "no-store",
           "X-Page": String(page),
           "X-Per-Page": hasPageParam ? "20" : String(streams.length),
           "X-Total-Count": String(totalCount),
@@ -791,9 +868,9 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     // Action: VOD Info
     if (action === "get_vod_info") {
-      const vodId = getParam(params, "vod_id") || getParam(params, "stream_id");
-      if (!vodId) {
-        return Response.json({}, { status: 200, headers: CORS_HEADERS });
+      const vodId = String(getParam(params, "vod_id") || getParam(params, "stream_id") || "").trim();
+      if (!vodId || !/^\d+$/.test(vodId)) {
+        return Response.json({}, { status: 200, headers: { ...CORS_HEADERS, "Cache-Control": "no-store" } });
       }
       const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
       const cachedRes = await tryEdgeMatch(cacheKey);
@@ -806,7 +883,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "public, max-age=1800, s-maxage=21600",
+          "Cache-Control": info?.info ? "public, max-age=1800, s-maxage=21600" : "no-store",
         },
       });
       return info?.info ? tryEdgePut(cacheKey, res) : res;
@@ -835,7 +912,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       const catId = getParam(params, "category_id");
       const pageRaw = getParam(params, "page");
       const hasPageParam = pageRaw !== null && pageRaw !== undefined && pageRaw !== "";
-      const page = parseInt(pageRaw || "1", 10) || 1;
+      const page = Math.max(1, parseInt(pageRaw || "1", 10) || 1);
       const search = extractSearchQuery(params);
 
       // Block bulk load-all series requests when disableBulkVod applies (true, or "auto" for OwnTV).
@@ -859,7 +936,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         );
       }
 
-      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
+      const cacheKey = buildCanonicalTmdbCacheKey(url.origin, "get_series", params);
       const cachedRes = await tryEdgeMatch(cacheKey);
       if (cachedRes) return cachedRes;
 
@@ -871,7 +948,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "public, max-age=1800, s-maxage=21600",
+          "Cache-Control": series.length > 0 ? "public, max-age=1800, s-maxage=21600" : "no-store",
           "X-Page": String(page),
           "X-Per-Page": hasPageParam ? "20" : String(series.length),
           "X-Total-Count": String(totalCount),
@@ -898,7 +975,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         ""
       ).toLowerCase();
       const query = extractSearchQuery(params);
-      const page = parseInt(getParam(params, "page") || "1", 10) || 1;
+      const page = Math.max(1, parseInt(getParam(params, "page") || "1", 10) || 1);
 
       const isSeries =
         action === "search_series" ||
@@ -914,7 +991,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
           headers: {
             ...CORS_HEADERS,
             "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "public, max-age=1800, s-maxage=21600",
+            "Cache-Control": series.length > 0 ? "public, max-age=1800, s-maxage=21600" : "no-store",
             "X-Page": String(page),
             "X-Per-Page": "20",
             "X-Total-Count": String(series._totalCount !== undefined ? series._totalCount : series.length),
@@ -931,7 +1008,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "public, max-age=1800, s-maxage=21600",
+          "Cache-Control": streams.length > 0 ? "public, max-age=1800, s-maxage=21600" : "no-store",
           "X-Page": String(page),
           "X-Per-Page": "20",
           "X-Total-Count": String(streams._totalCount !== undefined ? streams._totalCount : streams.length),
@@ -942,9 +1019,9 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
 
     // Action: Series Info
     if (action === "get_series_info") {
-      const seriesId = getParam(params, "series_id") || getParam(params, "stream_id");
-      if (!seriesId) {
-        return Response.json({}, { status: 200, headers: CORS_HEADERS });
+      const seriesId = String(getParam(params, "series_id") || getParam(params, "stream_id") || "").trim();
+      if (!seriesId || !/^\d+$/.test(seriesId)) {
+        return Response.json({}, { status: 200, headers: { ...CORS_HEADERS, "Cache-Control": "no-store" } });
       }
       const cacheKey = buildCanonicalTmdbCacheKey(url.origin, action, params);
       const cachedRes = await tryEdgeMatch(cacheKey);
@@ -957,7 +1034,7 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
         headers: {
           ...CORS_HEADERS,
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "public, max-age=1800, s-maxage=21600",
+          "Cache-Control": info?.info ? "public, max-age=1800, s-maxage=21600" : "no-store",
         },
       });
       return info?.info ? tryEdgePut(cacheKey, res) : res;
@@ -990,32 +1067,41 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
   if (pathname.startsWith("/live/")) {
     const parts = url.pathname.split("/").filter(Boolean); // ['live', username, password, streamId]
     if (parts.length >= 4) {
+      const username = safeDecodeSegment(parts[1]);
+      const password = safeDecodeSegment(parts[2]);
+      if (username === null || password === null) {
+        return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
+      }
       return handleLiveStreamPlayback({
-        username: parts[1],
-        password: parts[2],
+        username,
+        password,
         rawStream: parts[3],
         config,
         getOrGeneratePlaylist,
         timeStr,
         userAgent,
+        corsHeaders: CORS_HEADERS,
       });
     }
   }
 
-  // 3. Handle /movie/:username/:password/:streamId or /vod/:username/:password/:streamId (.mp4 | .mkv | .m3u8 | raw id)
-  if (pathname.startsWith("/movie/") || pathname.startsWith("/vod/")) {
+  // 3. Handle /movie/:username/:password/:streamId (.mp4 | .mkv | .m3u8 | raw id; /vod/ alias removed)
+  if (pathname.startsWith("/movie/")) {
     const parts = url.pathname.split("/").filter(Boolean); // ['movie', username, password, streamId]
     if (parts.length >= 4) {
-      const username = parts[1];
-      const password = parts[2];
+      const username = safeDecodeSegment(parts[1]);
+      const password = safeDecodeSegment(parts[2]);
       const rawStream = parts[3];
 
       const streamIdMatch = rawStream.match(/^(\d+)/);
       if (!streamIdMatch) {
-        console.warn(`[XTREAM:UNSUPPORTED ${timeStr}] ⚠️ Invalid movie stream format requested: "${rawStream}" (User: "${username}", App: "${userAgent}")`);
+        console.warn(`[XTREAM:UNSUPPORTED ${timeStr}] ⚠️ Invalid movie stream format requested: "${rawStream}" (User: "${username || ""}", App: "${userAgent}")`);
         return new Response("Invalid movie id", { status: 400, headers: CORS_HEADERS });
       }
 
+      if (username === null || password === null) {
+        return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
+      }
       const streamId = parseInt(streamIdMatch[1], 10);
       const auth = authenticateUser(username, password, config);
       if (!auth.valid) {
@@ -1043,16 +1129,19 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
   if (pathname.startsWith("/series/")) {
     const parts = url.pathname.split("/").filter(Boolean); // ['series', username, password, episodeId]
     if (parts.length >= 4) {
-      const username = parts[1];
-      const password = parts[2];
+      const username = safeDecodeSegment(parts[1]);
+      const password = safeDecodeSegment(parts[2]);
       const rawStream = parts[3];
 
       const decoded = decodeEpisodeId(rawStream);
       if (!decoded || !decoded.seriesId) {
-        console.warn(`[XTREAM:UNSUPPORTED ${timeStr}] ⚠️ Invalid series episode format requested: "${rawStream}" (User: "${username}", App: "${userAgent}")`);
+        console.warn(`[XTREAM:UNSUPPORTED ${timeStr}] ⚠️ Invalid series episode format requested: "${rawStream}" (User: "${username || ""}", App: "${userAgent}")`);
         return new Response("Invalid episode id", { status: 400, headers: CORS_HEADERS });
       }
 
+      if (username === null || password === null) {
+        return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
+      }
       const auth = authenticateUser(username, password, config);
       if (!auth.valid) {
         return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
@@ -1085,66 +1174,44 @@ async function handleXtreamRequest({ req, url, config = defaultConfig, getOrGene
       !RESERVED_ROOT_SEGMENTS.has(parts[0].toLowerCase()) &&
       /^\d+(?:\.(?:ts|m3u8))?$/i.test(parts[2])
     ) {
+      const username = safeDecodeSegment(parts[0]);
+      const password = safeDecodeSegment(parts[1]);
+      if (username === null || password === null) {
+        return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
+      }
       return handleLiveStreamPlayback({
-        username: parts[0],
-        password: parts[1],
+        username,
+        password,
         rawStream: parts[2],
         config,
         getOrGeneratePlaylist,
         timeStr,
         userAgent,
+        corsHeaders: CORS_HEADERS,
       });
     }
   }
 
-  // 5. Handle /get.php (Download M3U Playlist via Xtream credentials)
-  if (pathname === "/get.php" || pathname.endsWith("/get.php")) {
-    const username = url.searchParams.get("username") || url.searchParams.get("u");
-    const password = url.searchParams.get("password") || url.searchParams.get("p");
-    const type = url.searchParams.get("type") || "m3u_plus";
-
-    console.log(`[XTREAM ${timeStr}] 📄 M3U Playlist download requested via /get.php (user: "${username}", type: "${type}", app: "${userAgent}")`);
-
+  // 5. Handle Xtream XMLTV EPG endpoint (/xmltv.php - requires authentication; /get.php removed)
+  if (pathname === "/xmltv.php" || pathname.endsWith("/xmltv.php")) {
+    const username = getParam(url.searchParams, "username") || getParam(url.searchParams, "u");
+    const password = getParam(url.searchParams, "password") || getParam(url.searchParams, "p");
     const auth = authenticateUser(username, password, config);
     if (!auth.valid) {
-      console.warn(`[XTREAM ${timeStr}] ❌ Unauthorized /get.php request for user "${username}"`);
+      console.warn(`[XTREAM ${timeStr}] ❌ Unauthorized /xmltv.php request for user "${username || ""}"`);
       return new Response("Unauthorized", { status: 401, headers: CORS_HEADERS });
     }
 
-    const providerKey = auth.provider;
-    const providerDef = PROVIDER_MAP[providerKey];
-    const m3uContent = await getOrGeneratePlaylist(providerDef.filename, providerDef.generator, providerKey);
+    console.log(`[XTREAM ${timeStr}] 📅 XMLTV EPG download requested via ${pathname} (user: "${auth.username}", App: "${userAgent}")`);
 
-    return new Response(m3uContent, {
-      status: 200,
-      headers: {
-        ...CORS_HEADERS,
-        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-        "Content-Disposition": `attachment; filename="${providerDef.filename}"`,
-      },
-    });
-  }
-
-  // 6. Handle EPG endpoints (/xmltv.php, /epg.php, /epg.xml, /epg, /channel/epg, /channel.xml, etc.)
-  if (
-    pathname === "/xmltv.php" ||
-    pathname.endsWith("/xmltv.php") ||
-    pathname === "/epg.php" ||
-    pathname.endsWith("/epg.php") ||
-    pathname === "/epg.xml" ||
-    pathname.endsWith("/epg.xml") ||
-    pathname === "/epg" ||
-    pathname === "/channel.xml" ||
-    pathname === "/channel/epg" ||
-    pathname === "/channel/epg.xml" ||
-    pathname === "/channel/epg.php"
-  ) {
-    console.log(`[XTREAM ${timeStr}] 📅 XMLTV EPG download requested via ${pathname} (App: "${userAgent}")`);
-
-    const country = url.searchParams.get("country");
+    const rawCountry = getParam(url.searchParams, "country");
     let targetEpgUrl = "";
-    if (country) {
-      targetEpgUrl = `https://iptv-epg.org/files/epg-${country.toLowerCase().trim()}.xml.gz`;
+    if (rawCountry !== null && rawCountry.trim() !== "") {
+      const normalizedCountry = rawCountry.toLowerCase().trim();
+      if (!/^[a-z]{2}$/.test(normalizedCountry)) {
+        return new Response("Invalid country code", { status: 400, headers: CORS_HEADERS });
+      }
+      targetEpgUrl = `https://iptv-epg.org/files/epg-${normalizedCountry}.xml.gz`;
     } else {
       const epgSources = (config?.timEpgUrl || config?.epgUrl || "https://iptv-epg.org/files/epg-us.xml.gz").split(",");
       targetEpgUrl = epgSources[0].trim();
@@ -1226,5 +1293,6 @@ module.exports = {
   PROVIDER_MAP,
   authenticateUser,
   parseM3uToXtream,
+  sanitizeLogUrl,
   handleXtreamRequest,
 };

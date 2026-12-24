@@ -2,6 +2,7 @@ const {
   PROVIDER_MAP,
   authenticateUser,
   parseM3uToXtream,
+  sanitizeLogUrl,
   handleXtreamRequest,
 } = require("./xtream");
 const { buildVodResolverUrl, buildSeriesResolverUrl, encodeEpisodeId, decodeEpisodeId, indexCatalog } = require("./providers/tmdb");
@@ -27,7 +28,10 @@ async function runXtreamTests() {
   // --- Test 1: Authentication ---
   console.log("--- Test 1: Authentication ---");
 
-  const currentPass = config.xtreamPassword || "iptv";
+  const currentPass = config.xtreamPassword;
+  if (!currentPass) {
+    throw new Error("XTREAM_PASSWORD must be configured in .env to run tests");
+  }
   const authValid = authenticateUser("strm", currentPass, config);
   console.log(`Valid user (strm / ${currentPass}):`, authValid.valid ? "PASSED" : "FAILED", authValid);
   if (!authValid.valid || authValid.provider !== "strm") {
@@ -45,17 +49,38 @@ async function runXtreamTests() {
   if (authInvalidProvider.valid) {
     throw new Error("Auth test failed: accepted invalid provider");
   }
+  if (authInvalidPass.error !== authInvalidProvider.error) {
+    throw new Error(`Auth error message leaks user existence: "${authInvalidPass.error}" vs "${authInvalidProvider.error}"`);
+  }
 
-  // Custom user config test
+  // Custom user config test (strict XTREAM_USERS mode)
   const customCfg = {
     ...config,
-    xtreamUsers: "sports_fan:secret123:strm,movie_buff:pass456:cine,vip:allpass:all",
+    xtreamUsers: "sports_fan:secret123:strm,colon_user:p@ss:word:strm,movie_buff:pass456:cine,vip:allpass:all,blankpass::strm",
   };
   const authCustom = authenticateUser("sports_fan", "secret123", customCfg);
   console.log("Custom user mapping (sports_fan -> strm):", authCustom.valid && authCustom.provider === "strm" ? "PASSED" : "FAILED");
   if (!authCustom.valid || authCustom.provider !== "strm") {
     throw new Error("Auth test failed for custom mapping");
   }
+  const authColon = authenticateUser("colon_user", "p@ss:word", customCfg);
+  if (!authColon.valid || authColon.provider !== "strm") {
+    throw new Error("Auth test failed: XTREAM_USERS password containing ':' must be supported");
+  }
+  if (authenticateUser("strm", currentPass, customCfg).valid) {
+    throw new Error("Auth test failed: direct provider login must be rejected when XTREAM_USERS is set");
+  }
+  if (authenticateUser("blankpass", "anything", customCfg).valid || authenticateUser("blankpass", "", customCfg).valid) {
+    throw new Error("Auth test failed: blank password entry in XTREAM_USERS must be rejected");
+  }
+  const emptyPassCfg = { ...config, xtreamPassword: "", xtreamUsers: "" };
+  if (authenticateUser("strm", "iptv", emptyPassCfg).valid || authenticateUser("strm", "", emptyPassCfg).valid) {
+    throw new Error("Auth test failed: missing/empty XTREAM_PASSWORD must fail closed");
+  }
+  if (authenticateUser("strm", "", config).valid) {
+    throw new Error("Auth test failed: empty password must always be rejected");
+  }
+  console.log("Fail-closed auth (no default/empty pass, XTREAM_USERS exclusive): PASSED");
 
   // --- Test 2: M3U to Xtream Parser ---
   console.log("\n--- Test 2: M3U Parser ---");
@@ -172,7 +197,7 @@ https://stream.example.com/skypl/index.m3u8
     throw new Error("Stream redirect failed");
   }
 
-  // 3e. get.php (M3U download)
+  // 3e. /get.php removed (Xtream API only)
   const getReq = new Request(`http://localhost:3030/get.php?username=strm&password=${currentPass}`);
   const getRes = await handleXtreamRequest({
     req: getReq,
@@ -180,8 +205,10 @@ https://stream.example.com/skypl/index.m3u8
     config,
     getOrGeneratePlaylist: dummyGetOrGenerate,
   });
-  const getText = await getRes.text();
-  console.log("get.php M3U download verified:", getText.includes("#EXTM3U") ? "PASSED" : "FAILED");
+  if (getRes !== null) {
+    throw new Error("Expected removed /get.php endpoint to return null");
+  }
+  console.log("Removed /get.php endpoint check: PASSED");
 
   // --- Test 4: VOD and Series Endpoints ---
   console.log("\n--- Test 4: VOD & Series Integration ---");
@@ -317,7 +344,7 @@ https://stream.example.com/skypl/index.m3u8
       throw new Error("Pagination test failed");
     }
 
-    // 4c. get_vod_info (Interstellar tmdbId 157336)
+    // 4c. get_vod_info (Interstellar tmdbId 157336) - Xtream standard fields
     const vodInfoReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&vod_id=157336`);
     const vodInfoRes = await handleXtreamRequest({
       req: vodInfoReq,
@@ -331,9 +358,45 @@ https://stream.example.com/skypl/index.m3u8
       duration: vodInfo?.info?.duration,
       actors: vodInfo?.info?.actors,
     });
-    if (!vodInfo?.movie_data?.name) {
-      throw new Error("Failed get_vod_info");
+    if (
+      !vodInfo?.movie_data?.name ||
+      vodInfo?.info?.tmdb_id !== "157336" ||
+      vodInfo?.info?.duration !== "02:49:00" ||
+      vodInfo?.info?.duration_secs !== 169 * 60 ||
+      !vodInfo?.info?.releasedate ||
+      vodInfo?.info?.releasedate !== vodInfo?.info?.release_date ||
+      !Array.isArray(vodInfo?.movie_data?.category_ids) ||
+      !/^\d+(\.\d)?$/.test(String(vodInfo?.info?.rating || ""))
+    ) {
+      throw new Error(`get_vod_info Xtream standard check failed: ${JSON.stringify(vodInfo)}`);
     }
+
+    // 4c-1. get_series_info (Breaking Bad tmdbId 1396) - Xtream standard fields
+    const serInfoReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series_info&series_id=1396`);
+    const serInfoRes = await handleXtreamRequest({
+      req: serInfoReq,
+      url: new URL(serInfoReq.url),
+      config,
+      getOrGeneratePlaylist: dummyGetOrGenerate,
+    });
+    const serInfo = await serInfoRes.json();
+    const bbEp1 = serInfo?.episodes?.["1"]?.[0];
+    if (
+      serInfo?.info?.tmdb_id !== "1396" ||
+      !String(serInfo?.info?.director || "").includes("Vince Gilligan") ||
+      !serInfo?.info?.releasedate ||
+      serInfo?.info?.releasedate !== serInfo?.info?.releaseDate ||
+      !bbEp1?.info?.movie_image ||
+      !bbEp1?.info?.air_date ||
+      bbEp1?.info?.releasedate !== bbEp1?.info?.air_date ||
+      !bbEp1?.info?.plot ||
+      bbEp1?.info?.episode !== 1 ||
+      bbEp1?.info?.duration !== "00:59:00" ||
+      bbEp1?.added === String(Math.floor(Date.now() / 1000))
+    ) {
+      throw new Error(`get_series_info Xtream standard check failed: info=${JSON.stringify(serInfo?.info)}, ep1=${JSON.stringify(bbEp1)}`);
+    }
+    console.log("get_series_info Xtream standard check (tmdb_id, director, HH:MM:SS, movie_image, air_date, plot): PASSED");
   } else {
     console.log("Skipping live TMDB pagination & get_vod_info tests (TMDB_API_KEY not set)");
   }
@@ -404,7 +467,13 @@ https://stream.example.com/skypl/index.m3u8
   // --- Test 5: Aliases & Extended Client Compatibility ---
   console.log("\n--- Test 5: Player Aliases & Compatibility ---");
 
-  // 5a. panel_api.php alias
+  // 5a. allowed_output_formats & removed legacy /panel_api.php alias
+  if (
+    !infoJson?.user_info?.allowed_output_formats?.includes("mp4") ||
+    infoJson?.user_info?.allowed_output_formats?.includes("avi")
+  ) {
+    throw new Error(`Unexpected allowed_output_formats: ${JSON.stringify(infoJson?.user_info?.allowed_output_formats)}`);
+  }
   const panelReq = new Request(`http://localhost:3030/panel_api.php?username=strm&password=${currentPass}`);
   const panelRes = await handleXtreamRequest({
     req: panelReq,
@@ -412,12 +481,10 @@ https://stream.example.com/skypl/index.m3u8
     config,
     getOrGeneratePlaylist: dummyGetOrGenerate,
   });
-  const panelJson = await panelRes.json();
-  console.log("panel_api.php alias status:", panelJson?.user_info?.status === "Active" ? "PASSED" : "FAILED");
-  console.log("allowed_output_formats:", panelJson?.user_info?.allowed_output_formats);
-  if (!panelJson?.user_info?.allowed_output_formats?.includes("mp4")) {
-    throw new Error("allowed_output_formats must include mp4 for VOD compatibility");
+  if (panelRes !== null) {
+    throw new Error("Expected removed /panel_api.php alias to return null");
   }
+  console.log("Removed /panel_api.php alias & allowed_output_formats: PASSED");
 
   // 5b. action=get_series_streams alias
   const seriesStreamsReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series_streams&category_id=1001`);
@@ -452,7 +519,7 @@ https://stream.example.com/skypl/index.m3u8
     console.log("get_vod_info subtitles field:", Array.isArray(vodFallbackJson?.info?.subtitles) ? "PASSED" : "FAILED");
   }
 
-  // 5d. /vod/ route alias
+  // 5d. /vod/ route alias removed (/movie/ only)
   const vodRouteReq = new Request(`http://localhost:3030/vod/strm/${currentPass}/157336.mp4`);
   const vodRouteRes = await handleXtreamRequest({
     req: vodRouteReq,
@@ -460,10 +527,10 @@ https://stream.example.com/skypl/index.m3u8
     config,
     getOrGeneratePlaylist: dummyGetOrGenerate,
   });
-  console.log("/vod/ route alias status:", vodRouteRes.status === 302 ? "PASSED" : "FAILED");
-  if (vodRouteRes.status !== 302 || vodRouteRes.headers.get("Location") !== expectedMovieLoc) {
-    throw new Error("/vod/ route alias failed redirect");
+  if (vodRouteRes !== null) {
+    throw new Error("Expected removed /vod/ alias to return null");
   }
+  console.log("Removed /vod/ route alias: PASSED");
 
   // 5e. u/p shortcut params
   const upReq = new Request(`http://localhost:3030/player_api.php?u=strm&p=${currentPass}&action=get_vod_categories`);
@@ -534,26 +601,48 @@ https://stream.example.com/skypl/index.m3u8
   const epgTableJson = await epgTableRes.json();
   console.log("get_simple_data_table empty listings:", Array.isArray(epgTableJson.epg_listings) ? "PASSED" : "FAILED");
 
-  // 5l. /epg.xml & /channel/epg XMLTV EPG test
-  const epgXmlReq = new Request("http://localhost:3030/epg.xml");
-  const epgXmlRes = await handleXtreamRequest({
-    req: epgXmlReq,
-    url: new URL(epgXmlReq.url),
+  // 5l. /xmltv.php (authenticated) & removed non-Xtream EPG aliases
+  const unauthXmltvReq = new Request("http://localhost:3030/xmltv.php");
+  const unauthXmltvRes = await handleXtreamRequest({
+    req: unauthXmltvReq,
+    url: new URL(unauthXmltvReq.url),
     config,
     getOrGeneratePlaylist: dummyGetOrGenerate,
   });
-  const epgType = epgXmlRes.headers.get("content-type") || "";
-  const isEpgOk = (epgXmlRes.status === 200 || epgXmlRes.status === 302) && (epgType.includes("gzip") || epgType.includes("xml") || Boolean(epgXmlRes.headers.get("location")));
-  console.log("/epg.xml XMLTV response:", isEpgOk ? "PASSED" : "FAILED");
+  if (unauthXmltvRes.status !== 401) {
+    throw new Error(`Expected 401 for unauthenticated /xmltv.php, got ${unauthXmltvRes.status}`);
+  }
+  const badCountryReq = new Request(`http://localhost:3030/xmltv.php?username=strm&password=${currentPass}&country=../../etc/passwd`);
+  const badCountryRes = await handleXtreamRequest({
+    req: badCountryReq,
+    url: new URL(badCountryReq.url),
+    config,
+    getOrGeneratePlaylist: dummyGetOrGenerate,
+  });
+  if (badCountryRes.status !== 400) {
+    throw new Error(`Expected 400 for invalid country param on /xmltv.php, got ${badCountryRes.status}`);
+  }
+  const authXmltvReq = new Request(`http://localhost:3030/xmltv.php?username=strm&password=${currentPass}&redirect=true`);
+  const authXmltvRes = await handleXtreamRequest({
+    req: authXmltvReq,
+    url: new URL(authXmltvReq.url),
+    config,
+    getOrGeneratePlaylist: dummyGetOrGenerate,
+  });
+  const isEpgOk = authXmltvRes.status === 302 && (authXmltvRes.headers.get("location") || "").includes("epg-us");
+  console.log("/xmltv.php auth & country validation:", isEpgOk ? "PASSED" : "FAILED");
+  if (!isEpgOk) {
+    throw new Error("Authenticated /xmltv.php redirect failed");
+  }
 
-  const channelEpgReq = new Request("http://localhost:3030/channel/epg?redirect=true");
-  const channelEpgRes = await handleXtreamRequest({
-    req: channelEpgReq,
-    url: new URL(channelEpgReq.url),
-    config,
-    getOrGeneratePlaylist: dummyGetOrGenerate,
-  });
-  console.log("/channel/epg 302 redirect:", channelEpgRes.status === 302 && channelEpgRes.headers.get("location").includes("epg-us") ? "PASSED" : "FAILED");
+  for (const removedEpgPath of ["/epg.xml", "/epg", "/epg.php", "/channel/epg", "/channel.xml"]) {
+    const r = new Request(`http://localhost:3030${removedEpgPath}`);
+    const res = await handleXtreamRequest({ req: r, url: new URL(r.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+    if (res !== null) {
+      throw new Error(`Expected removed non-Xtream EPG path ${removedEpgPath} to return null`);
+    }
+  }
+  console.log("Removed non-Xtream EPG aliases: PASSED");
 
   // --- Test 6: Optimizations, Protocol Compatibility & Edge Cache ---
   console.log("\n--- Test 6: Optimizations & Protocol Compatibility ---");
@@ -614,11 +703,16 @@ https://stream.example.com/skypl/index.m3u8
   const epId1050 = encodeEpisodeId(37854, 1, 1050);
   const dec100 = decodeEpisodeId(epId100);
   const dec1050 = decodeEpisodeId(epId1050);
+  const epIdBig = encodeEpisodeId(12345678, 1, 120);
+  const decBig = decodeEpisodeId(epIdBig);
   if (dec100?.seriesId !== 37854 || dec100?.season !== 1 || dec100?.episode !== 100) {
     throw new Error(`encode/decode failed for S01E100: ${JSON.stringify(dec100)}`);
   }
   if (dec1050?.seriesId !== 37854 || dec1050?.season !== 1 || dec1050?.episode !== 1050) {
     throw new Error(`encode/decode failed for S01E1050: ${JSON.stringify(dec1050)}`);
+  }
+  if (decBig?.seriesId !== 12345678 || decBig?.season !== 1 || decBig?.episode !== 120) {
+    throw new Error(`encode/decode failed for 8-digit seriesId S01E120: ${epIdBig} -> ${JSON.stringify(decBig)}`);
   }
   const expectedOnePieceLoc = buildSeriesResolverUrl(37854, 1, 1050, config.seriesResolverUrl);
   const ep1050Req = new Request(`http://localhost:3030/series/strm/${currentPass}/${epId1050}.mp4`);
@@ -1061,7 +1155,7 @@ https://stream.example.com/epl.m3u8
     throw new Error("Expected itemById and searchEntries to be non-enumerable");
   }
 
-  // 9f. Cloudflare Pages Edge handler works outside CF runtime (no global caches)
+  // 9f. Cloudflare Pages Edge handler works outside CF runtime (no global caches) and enforces Xtream-only routes
   const { onRequest } = await import("./functions/[[route]].js");
   const edge404Res = await onRequest({
     request: new Request("https://iptv.example.com/nonexistent-route"),
@@ -1070,6 +1164,16 @@ https://stream.example.com/epl.m3u8
   if (edge404Res.status !== 404) {
     throw new Error(`Expected 404 from Edge handler for unknown route, got ${edge404Res.status}`);
   }
+  for (const blockedPath of ["/strm", "/all", "/all.m3u", "/channel4", "/dam.m3u", "/epg", "/epg.xml", "/get.php", "/panel_api.php", `/vod/strm/${currentPass}/157336.mp4`, "/catalog/vod.json", "/catalog/series.json"]) {
+    const blockedRes = await onRequest({
+      request: new Request(`https://iptv.example.com${blockedPath}`),
+      env: { XTREAM_PASSWORD: currentPass },
+      next: () => new Response("SHOULD_NOT_PASS_THROUGH", { status: 200 }),
+    });
+    if (blockedRes.status !== 404) {
+      throw new Error(`Expected 404 for non-Xtream/static route ${blockedPath}, got ${blockedRes.status}`);
+    }
+  }
   const edgeAuthRes = await onRequest({
     request: new Request(`https://iptv.example.com/player_api.php?username=strm&password=${currentPass}`),
     env: { XTREAM_PASSWORD: currentPass },
@@ -1077,6 +1181,93 @@ https://stream.example.com/epl.m3u8
   const edgeAuthJson = await edgeAuthRes.json();
   if (edgeAuthRes.status !== 200 || edgeAuthJson?.user_info?.auth !== 1) {
     throw new Error("Edge handler Xtream auth failed");
+  }
+
+  // 9g. Password redaction in HTTP access logs
+  if (
+    sanitizeLogUrl(new URL("https://iptv.example.com/player_api.php?username=strm&password=secret123&action=get_vod_categories")).includes("secret123") ||
+    sanitizeLogUrl(new URL("https://iptv.example.com/live/strm/secret123/456.m3u8")).includes("secret123") ||
+    sanitizeLogUrl(new URL("https://iptv.example.com/movie/strm/secret123/157336.mp4")).includes("secret123") ||
+    sanitizeLogUrl(new URL("https://iptv.example.com/series/strm/secret123/13990101.mp4")).includes("secret123") ||
+    sanitizeLogUrl(new URL("https://iptv.example.com/strm/secret123/456.ts")).includes("secret123")
+  ) {
+    throw new Error("sanitizeLogUrl failed to redact password");
+  }
+
+  // 9h. Non-numeric VOD/Series IDs rejected (no TMDB path injection), empty responses not cached
+  const badVodInfoReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_info&vod_id=157336/../tv/1396`);
+  const badVodInfoRes = await handleXtreamRequest({ req: badVodInfoReq, url: new URL(badVodInfoReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+  const badSeriesInfoReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series_info&series_id=../movie/157336`);
+  const badSeriesInfoRes = await handleXtreamRequest({ req: badSeriesInfoReq, url: new URL(badSeriesInfoReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+  if (
+    badVodInfoRes.headers.get("Cache-Control") !== "no-store" ||
+    badSeriesInfoRes.headers.get("Cache-Control") !== "no-store"
+  ) {
+    throw new Error("Expected no-store Cache-Control for invalid vod_id/series_id");
+  }
+
+  // 9i. Negative page clamped to 1 (no JS negative slice wraparound)
+  const negPageReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=1002&page=-1`);
+  const negPageRes = await handleXtreamRequest({ req: negPageReq, url: new URL(negPageReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+  const negPageJson = await negPageRes.json();
+  if (negPageRes.headers.get("X-Page") !== "1" || negPageJson[0]?.num !== 1) {
+    throw new Error(`Expected negative page to clamp to page 1, got X-Page=${negPageRes.headers.get("X-Page")}, num=${negPageJson[0]?.num}`);
+  }
+
+  // 9j. get_series_streams alias shares edgeCache key with get_series
+  const aliasCacheStore = new Map();
+  const aliasEdgeCache = {
+    async match(k) { const h = aliasCacheStore.get(k); return h ? h.clone() : null; },
+    put(k, r) { aliasCacheStore.set(k, r.clone()); },
+  };
+  await handleXtreamRequest({ req: new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series&category_id=1002&page=1`), url: new URL(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series&category_id=1002&page=1`), config, getOrGeneratePlaylist: dummyGetOrGenerate, edgeCache: aliasEdgeCache });
+  await handleXtreamRequest({ req: new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series_streams&category_id=1002&page=1`), url: new URL(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_series_streams&category_id=1002&page=1`), config, getOrGeneratePlaylist: dummyGetOrGenerate, edgeCache: aliasEdgeCache });
+  if (aliasCacheStore.size !== 1) {
+    throw new Error(`Expected get_series and get_series_streams to share 1 cache entry, got ${aliasCacheStore.size}`);
+  }
+
+  // 9k. Strict CORS header (no wildcard "*")
+  const corsOrigin = infoRes.headers.get("Access-Control-Allow-Origin");
+  if (!corsOrigin || corsOrigin === "*" || corsOrigin !== config.corsOrigin) {
+    throw new Error(`Expected Access-Control-Allow-Origin="${config.corsOrigin}", got "${corsOrigin}"`);
+  }
+  if (infoRes.headers.get("Vary") !== "Origin") {
+    throw new Error(`Expected Vary: Origin, got "${infoRes.headers.get("Vary")}"`);
+  }
+
+  // 9l. Search scoped to category_id must not leak unrelated movies (including unknown category IDs)
+  const kidSearchReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=1030&search=Deadpool&page=1`);
+  const kidSearchRes = await handleXtreamRequest({ req: kidSearchReq, url: new URL(kidSearchReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+  const kidSearchJson = await kidSearchRes.json();
+  if (kidSearchJson.length !== 0) {
+    throw new Error(`Expected 0 Deadpool movies inside Kids 0-5 (1030), got ${kidSearchJson.length}`);
+  }
+  const unknownCatSearchReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&category_id=9999999&search=Avatar&page=1`);
+  const unknownCatSearchRes = await handleXtreamRequest({ req: unknownCatSearchReq, url: new URL(unknownCatSearchReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+  const unknownCatSearchJson = await unknownCatSearchRes.json();
+  if (unknownCatSearchJson.length !== 0 || unknownCatSearchRes.headers.get("X-Total-Count") !== "0") {
+    throw new Error(`Expected 0 results for unknown category_id search, got ${unknownCatSearchJson.length}`);
+  }
+
+  // 9m. URL-encoded special chars in playback path credentials & malformed escape handling
+  const encMovieReq = new Request("http://localhost:3030/movie/colon_user/p%40ss%3Aword/157336.mp4");
+  const encMovieRes = await handleXtreamRequest({ req: encMovieReq, url: new URL(encMovieReq.url), config: customCfg, getOrGeneratePlaylist: dummyGetOrGenerate });
+  const badEscReq = new Request("http://localhost:3030/live/strm/%E0%A4%A/123.m3u8");
+  const badEscRes = await handleXtreamRequest({ req: badEscReq, url: new URL(badEscReq.url), config: customCfg, getOrGeneratePlaylist: dummyGetOrGenerate });
+  if (encMovieRes.status !== 302 || badEscRes.status !== 401) {
+    throw new Error(`Expected encMovie=302 and badEsc=401, got ${encMovieRes.status} and ${badEscRes.status}`);
+  }
+  if (hasTmdbKey) {
+    const avatarSearchReq = new Request(`http://localhost:3030/player_api.php?username=strm&password=${currentPass}&action=get_vod_streams&search=Avatar&page=1`);
+    const avatarSearchRes = await handleXtreamRequest({ req: avatarSearchReq, url: new URL(avatarSearchReq.url), config, getOrGeneratePlaylist: dummyGetOrGenerate });
+    const avatarSearchJson = await avatarSearchRes.json();
+    const nowPlusDay = Math.floor(Date.now() / 1000) + 86400;
+    if (!avatarSearchJson.every(m => parseInt(m.added, 10) <= nowPlusDay)) {
+      throw new Error("Search returned unreleased future movies");
+    }
+    if (!avatarSearchJson.every(m => m.rating === "0" || /^\d+(\.\d)?$/.test(String(m.rating)))) {
+      throw new Error("Expected rating formatted to 1 decimal place in VOD search results");
+    }
   }
 
   console.log("Core helpers, security & Edge regression checks: PASSED");

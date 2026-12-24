@@ -41,9 +41,9 @@ A Bun-based high-performance IPTV solution that automatically generates playlist
   - `cdn.js`: Handler for `cdnlivetv.tv` / CDN Live TV live sports events & schedule.
 - `utils/helpers.js`: Shared formatting, icon mappings, timezone conversions, and config merging.
 - `generate.js`: Unified orchestrator combining all provider modules into single/combined playlists.
-- `routes.js`: Centralized route-to-generator mappings used across Bun server and Cloudflare Pages.
-- `server.js`: Native Bun HTTP server with in-memory TTL caching and on-demand playlist generation.
-- `functions/[[route]].js`: Cloudflare Pages Edge functions with edge caching.
+- `xtream.js`: Xtream Codes API router, authentication, parser, and endpoint handlers.
+- `server.js`: Native Bun HTTP server (Xtream-only) with in-memory TTL caching and on-demand playlist generation.
+- `functions/[[route]].js`: Cloudflare Pages Edge functions (Xtream-only) with edge caching.
 - `config.js`: Centralized configuration.
 - `test.js`: End-to-end integration test suite.
 
@@ -91,96 +91,14 @@ docker-compose logs -f
 
 ## Client Playback & Endpoints
 
-Add the playlist URL to your favorite IPTV player (TiviMate, VLC, OTT Navigator):
+For security, the server runs in **Xtream-only mode**. Direct M3U routes (`/strm`, `/all`, `/channel4`, etc.), `/get.php`, legacy aliases (`/panel_api.php`, `/vod/`), public EPG aliases (`/epg`, `/epg.xml`, `/channel/epg`), and public `/catalog/*.json` access are disabled and return `404`.
 
-- **STRM Provider** (`strmfree.st`):
-  ```text
-  https://iptv-140.pages.dev/strm
-  ```
-  *(or `/stream`)*
-
-- **PPV Provider** (`api.ppv.st`):
-  ```text
-  https://iptv-140.pages.dev/ppv
-  ```
-
-- **GK Provider** (`api.reedstreams.link`):
-  ```text
-  https://iptv-140.pages.dev/gk
-  ```
-
-- **TimStreams Live** (`tim-streams.com/api/live-upcoming`):
-  ```text
-  https://iptv-140.pages.dev/tim
-  ```
-
-- **TimStreams 24/7 Channels** (220 Channels, Sports, Entertainment, Movies, News with Full EPG):
-  ```text
-  https://iptv-140.pages.dev/channel
-  ```
-  *(or `/channels`, `/channel.m3u`)*
-  - **EPG Integration**: Tự động tích hợp trong header `#EXTM3U` qua thẻ `url-tvg` và `x-tvg-url` (100% kênh có `tvg-id` chuẩn XMLTV).
-  - **EPG Endpoints**:
-    - Mặc định: `https://iptv-140.pages.dev/channel/epg` (hoặc `/epg`, `/epg.xml`, `/channel.xml`)
-    - Theo quốc gia: `https://iptv-140.pages.dev/epg?country=uk` (`us`, `it`, `pl`, `es`, `fr`, `de`, `pt`, `au`, `nz`, `in`, `ca`)
-    - Chuyển hướng trực tiếp: `https://iptv-140.pages.dev/channel/epg?redirect=true`
-
-- **SportsBite 24/7 Channels** (830+ Channels, 47 Countries, Sports, Movies, News):
-  ```text
-  https://iptv-140.pages.dev/channel2
-  ```
-
-- **VidCDN 24/7 Channels** (980+ Channels, 48+ Countries, Sports, Movies, News):
-  ```text
-  https://iptv-140.pages.dev/channel3
-  ```
-  *(or `/vidcdn`)*
-
-- **PitSport Provider** (`pitsport.st/api/v1/home`):
-  ```text
-  https://iptv-140.pages.dev/pit
-  ```
-
-- **Cinevid Provider** (`cinevid.pro/api/public/events`):
-  ```text
-  https://iptv-140.pages.dev/cine
-  ```
-  *(or `/cinevid`)*
-
-- **DAM Provider** (`ondemand.st/papi/api/streams`):
-  ```text
-  https://iptv-140.pages.dev/dam
-  ```
-  *(or `/dam.m3u`, `/ondemand`)*
-
-- **Sports247 Live Events** (`en.sports247.ru/events`):
-  ```text
-  https://iptv-140.pages.dev/247
-  ```
-  *(or `/247.m3u`, `/sports247`)*
-
-- **Sports247 24/7 Channels** (2,750+ Channels across 56 Countries):
-  ```text
-  https://iptv-140.pages.dev/channel4
-  ```
-  *(or `/channel4.m3u`, `/sports247-channels`)*
-
-- **CDN Live TV 24/7 Channels** (`cdnlivetv.tv`):
-  ```text
-  https://iptv-140.pages.dev/channel5
-  ```
-  *(or `/channel5.m3u`)*
-
-- **CDN Live Sports Events** (`cdnlivetv.tv/api/v1/events/sports`):
-  ```text
-  https://iptv-140.pages.dev/cdn
-  ```
-  *(or `/cdn.m3u`, `/cdnlivetv`)*
-
-- **Combined Playlist** (All providers):
-  ```text
-  https://iptv-140.pages.dev/all
-  ```
+Authenticated endpoints:
+- **Xtream Codes API**: `/player_api.php`
+- **Live Streams**: `/live/:username/:password/:streamId.m3u8` (or `.ts`, raw id, or `/:username/:password/:streamId`)
+- **VOD Movies**: `/movie/:username/:password/:streamId.mp4`
+- **TV Series**: `/series/:username/:password/:episodeId.mp4`
+- **XMLTV EPG (auth required)**: `/xmltv.php?username=<user>&password=<pass>` (optional `country=us|uk|...`)
 
 ---
 
@@ -193,7 +111,7 @@ The server now natively implements the official **Xtream Codes API** standard (`
 When adding a playlist via **Xtream Codes Parameters**:
 - **Server URL**: `http://<your-server-or-domain>:3030` (or `https://iptv-140.pages.dev`)
 - **Username**: Name of the desired provider (see table below)
-- **Password**: `iptv` (default, or custom value set via `XTREAM_PASSWORD` in `.env`)
+- **Password**: Required via `XTREAM_PASSWORD` (no default password; empty passwords are rejected)
 
 ### Available Provider Accounts
 
@@ -219,10 +137,11 @@ When adding a playlist via **Xtream Codes Parameters**:
 
 In `.env`:
 ```env
-# Default global password for provider logins
-XTREAM_PASSWORD=iptv
+# Required password for provider logins when XTREAM_USERS is not set
+XTREAM_PASSWORD=your_strong_password_here
 
-# Optional: Map custom usernames to specific providers
+# Optional strict mode: map custom usernames to specific providers
+# When set, direct provider-name logins are disabled and blank passwords are rejected
 # Format: username:password:provider,username2:password2:provider2
 XTREAM_USERS=sports_fan:mysecret:strm,my_tv:pass123:channel4,vip_user:pass999:all
 ```
